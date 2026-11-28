@@ -9,17 +9,21 @@
 #include "link_stm32.h"
 #include "slam_engine.h"
 
-#define BUILD_MAP_WIDTH 300
-#define BUILD_MAP_HEIGHT 300
+#define BUILD_MAP_WIDTH 600
+#define BUILD_MAP_HEIGHT 600
 #define BUILD_MAP_CELLS (BUILD_MAP_WIDTH * BUILD_MAP_HEIGHT)
 #define BUILD_MAP_RESOLUTION 0.04f
-#define BUILD_MAP_ORIGIN_X (-6.0f)
-#define BUILD_MAP_ORIGIN_Y (-6.0f)
+#define BUILD_MAP_ORIGIN_X (-12.0f)
+#define BUILD_MAP_ORIGIN_Y (-12.0f)
+#define BUILD_MAP_SNAPSHOT_WIDTH 300
+#define BUILD_MAP_SNAPSHOT_HEIGHT 300
+#define BUILD_MAP_SNAPSHOT_CELLS (BUILD_MAP_SNAPSHOT_WIDTH * BUILD_MAP_SNAPSHOT_HEIGHT)
+#define BUILD_MAP_SNAPSHOT_STEP 2
 
 /** @brief 地图及统计量保留在 RAM/SDRAM 中，可通过调试器观察。 */
 extern Map g_build_map;
 extern Cell *g_build_map_cells; /**< 当前生效的前台栅格地图（位于片外 SDRAM，随双缓冲交换更新）。 */
-extern uint8_t g_build_map_obstacles[BUILD_MAP_CELLS]; /**< 快照生成时保存障碍分类，规划时复用。 */
+extern uint8_t *g_build_map_obstacles; /**< 位于片外 SDRAM 的障碍分类/规划代价数组（BUILD_MAP_CELLS 字节）。 */
 extern uint32_t g_build_map_frames;
 extern uint32_t g_build_map_skipped_no_pose;
 extern uint32_t g_build_map_stream_dropped;
@@ -91,6 +95,22 @@ void App_BuildMap_BorrowPlanBuffers(BuildMapPlanBuffers *buffers);
  * @note 返回经雷达闭环 map_T_odom 修正后的全局位姿；与导航、视觉共用。
  */
 bool App_BuildMap_GetRobotPose(Pose *pose);
+
+/**
+ * @brief 雷达点包完成坐标转换并匹配后的只读观察回调原型（供局部动态避障复用点云）。
+ * @param[in] pose 该批点云对应的全局地图位姿。
+ * @param[in] rays 相对当前车体/雷达航向的射线数组。
+ * @param[in] count 有效射线数。
+ * @param[in] ctx 调用方上下文。
+ */
+typedef void (*AppBuildMapRayObserver)(Pose pose, const Ray *rays, int count, void *ctx);
+
+/**
+ * @brief 注册雷达射线只读观察回调，不改变建图与纯定位冻结策略。
+ * @param[in] observer 回调函数，传 NULL 可取消注册。
+ * @param[in] ctx 回调上下文指针。
+ */
+void App_BuildMap_SetRayObserver(AppBuildMapRayObserver observer, void *ctx);
 
 /**
  * @brief 接收一包雷达点与插值里程计位姿；开启 SLAM 时按 360° 拼帧去畸变并执行前端匹配。

@@ -81,13 +81,13 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(obstacle_boxes(mask, 2), [(0, 0, 4, 2)])
         self.assertEqual(obstacle_boxes(np.ones((300, 300), dtype=bool)), [(0, 0, 300, 300)])
 
-    def test_real_map_covers_twelve_meters(self):
+    def test_real_map_covers_twenty_four_meters(self):
         cfg = real_map_settings()
-        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 12.0)
-        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 12.0)
-        self.assertEqual((cfg['width'], cfg['height']), (300, 300))
+        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 24.0)
+        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 24.0)
+        self.assertEqual((cfg['width'], cfg['height']), (600, 600))
         self.assertEqual(cfg['resolution'], 0.04)
-        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-6.0, -6.0))
+        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-12.0, -12.0))
 
     def test_first_pose_centers_map_without_rotating_frame(self):
         origin = (3.0, -5.0)
@@ -120,12 +120,12 @@ class RealStreamTest(unittest.TestCase):
         self.assertLess(image[0, 1], image[0, 0])  # Occupied has lower brightness.
         self.assertLess(window.ax.images[0].cmap(image[0, 1])[0],
                         window.ax.images[0].cmap(image[0, 0])[0])  # And is darker.
-        first_arrow = window.ax.patches[-1].get_path().vertices.copy()
+        np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0.45], [0, 0]), atol=1e-8)
         RealMappingWindow.draw(window, (0, 0, math.pi / 2))
         np.testing.assert_array_equal(image, window.ax.images[0].get_array())
-        self.assertEqual(window.ax.get_xlim(), (-6, 6))
-        self.assertEqual(window.ax.get_ylim(), (-6, 6))
-        self.assertFalse(np.allclose(first_arrow, window.ax.patches[-1].get_path().vertices))
+        self.assertEqual(window.ax.get_xlim(), (-12, 12))
+        self.assertEqual(window.ax.get_ylim(), (-12, 12))
+        np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0], [0, 0.45]), atol=1e-8)
 
     def test_snapshot_fragmented_and_reconnect(self):
         cells = np.zeros(10000, dtype=np.uint8)
@@ -146,7 +146,7 @@ class RealStreamTest(unittest.TestCase):
         cells = np.zeros(90000, dtype=np.uint8)
         cells[0:4] = [0, 1, 2, 3]; cells[-4:] = [3, 2, 1, 0]
         packed = (cells.reshape(-1, 4) * np.array([1, 4, 16, 64], dtype=np.uint8)).sum(axis=1).astype(np.uint8)
-        payload = b'M\x05' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.3, 1) + packed.tobytes()
+        payload = b'M\x06' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.3, 1) + packed.tobytes()
         body = struct.pack('<H', len(payload)) + payload
         wire = b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
         self.assertEqual(len(wire), 22525)
@@ -155,10 +155,13 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][3].shape, (300, 300))
         np.testing.assert_array_equal(rows[0][3].ravel(), cells)
-        self.assertEqual(rows[0][4], 12.0)
-        legacy = bytearray(wire); legacy[5] = 4
-        legacy[-2:] = struct.pack('<H', crc16(legacy[2:-2]))
-        self.assertEqual(StreamParser().feed(legacy)[0][4], 6.0)
+        self.assertEqual(rows[0][4], 24.0)
+        for version, span in ((4, 6.0), (5, 12.0)):
+            with self.subTest(version=version):
+                legacy = bytearray(wire)
+                legacy[5] = version
+                legacy[-2:] = struct.pack('<H', crc16(legacy[2:-2]))
+                self.assertEqual(StreamParser().feed(legacy)[0][4], span)
         self.assertEqual(parser.bad, 0)
 
     def test_obstacle_boxes_use_closed_cells(self):

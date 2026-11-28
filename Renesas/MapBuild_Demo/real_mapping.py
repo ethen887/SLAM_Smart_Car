@@ -42,7 +42,7 @@ def relative_pose(pose, origin):
 
 def real_map_settings():
     settings = defaults()['map']
-    settings.update(width=300, height=300, resolution=0.04, origin_x=-6.0, origin_y=-6.0)
+    settings.update(width=600, height=600, resolution=0.04, origin_x=-12.0, origin_y=-12.0)
     return settings
 
 
@@ -79,7 +79,7 @@ def obstacle_boxes(occupied, min_cells=1):
 
 NAV_PLAN, NAV_PATH_RECEIVED, NAV_GET_PATH = 8, 9, 10
 NAV_PLANNING, NAV_READY, NAV_RUNNING, NAV_PREVIEW = 1, 2, 3, 8
-MAX_PATH_POINTS = 1000
+MAX_PATH_POINTS = 1500
 
 
 def navigation_command(command, sequence, goal=None):
@@ -136,7 +136,7 @@ class StreamParser:
                 del self.buf[:total]; continue
             if length in (2519, 22519):
                 size = 100 if length == 2519 else 300
-                versions = (3,) if size == 100 else (4, 5)
+                versions = (3,) if size == 100 else (4, 5, 6)
                 if frame[4] != ord('M') or frame[5] not in versions or frame[22] > 1:
                     self.bad += 1; del self.buf[:total]; continue
                 seq, x, y, yaw = struct.unpack_from('<Ifff', frame, 6)
@@ -144,7 +144,8 @@ class StreamParser:
                     self.bad += 1; del self.buf[:total]; continue
                 packed = np.frombuffer(frame, dtype=np.uint8, count=size*size//4, offset=23)
                 cells = ((packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(size, size)
-                result.append(('map', seq, (x, y, yaw) if frame[22] else None, cells, 12.0 if frame[5] == 5 else 6.0))
+                span = 24.0 if frame[5] == 6 else (12.0 if frame[5] == 5 else 6.0)
+                result.append(('map', seq, (x, y, yaw) if frame[22] else None, cells, span))
                 del self.buf[:total]; continue
             seq, x, y, yaw, count = struct.unpack_from('<IfffB', frame, 4)
             if count > 16 or length != 17 + 8 * count:
@@ -191,7 +192,7 @@ class RealMappingWindow:
                                         values=('9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600'))
         self.baud_select.pack(side='left', padx=4)
         ttk.Label(serial_options, text='8N1（可输入其他波特率；连接后修改需重新连接）').pack(side='left')
-        self.status = tk.StringVar(value='连接后等待板端地图快照，范围 -6 至 +6 米。')
+        self.status = tk.StringVar(value='连接后等待板端地图快照，范围 -12 至 +12 米。')
         ttk.Label(self.win, textvariable=self.status).pack(fill='x', padx=8)
         self.fig = Figure(figsize=(7, 7)); self.fig.subplots_adjust(left=.12, right=.95, bottom=.12, top=.95); self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, self.win); self.canvas.get_tk_widget().pack(fill='both', expand=True)
@@ -241,7 +242,7 @@ class RealMappingWindow:
     def clear(self):
         with self.map_lock: self.latest_map = self.latest_path = None
         if self.grid: self.grid.close()
-        self.map_span = 12.0
+        self.map_span = 24.0
         self.grid = None; self.cells = np.zeros((300, 300), dtype=np.uint8)
         self.count = 0; self.last = None; self.gaps = 0; self.synced = False
         self.map_pose = None
@@ -292,7 +293,7 @@ class RealMappingWindow:
                         if self.device.write(frame) != len(frame): raise OSError('心跳未完整发送')
                     last_heartbeat = now
                 waiting = getattr(self.device, 'in_waiting', 0)
-                read_size = min(16384, waiting) if isinstance(waiting, int) and waiting > 0 else 4096
+                read_size = min(32768, waiting) if isinstance(waiting, int) and waiting > 0 else 4096
                 data = self.device.read(read_size)
                 for frame in self.parser.feed(data):
                     if frame[0] == 'map':
@@ -328,7 +329,7 @@ class RealMappingWindow:
             latest_path = self.latest_path; self.latest_path = None
         if latest is not None:
             _, self.last, pose, self.cells = latest[:4]
-            self.map_span = latest[4] if len(latest)>4 else 12.0
+            self.map_span = latest[4] if len(latest)>4 else 24.0
             self.count += 1; received = True
         for _ in range(500):
             try: item = self.queue.get_nowait()
@@ -347,7 +348,7 @@ class RealMappingWindow:
                 self.nav_status.set(f'导航：{NAV_STATES[state]}；{NAV_ERRORS[error]}；路径点 {count}，目标 {min(target+1, count)}/{count}')
                 continue
             _, seq, pose, self.cells = item[:4]
-            self.map_span = item[4] if len(item)>4 else 12.0
+            self.map_span = item[4] if len(item)>4 else 24.0
             self.last = seq; self.count += 1; received = True
         if received:
             self.map_pose = pose
@@ -365,20 +366,21 @@ class RealMappingWindow:
 
     def draw(self, pose):
         cfg = real_map_settings(); cells = self.cells
-        # v3/v4 retain their original 6 m extent; v5 covers 12 m.
+        # v3/v4 retain 6 m extent; v5 covers 12 m; v6 covers 24 m at 300x300.
         cfg['height'], cfg['width'] = cells.shape
-        span = getattr(self, 'map_span', 12.0)
+        span = getattr(self, 'map_span', 24.0)
         cfg['origin_x'] = cfg['origin_y'] = -span/2
         cfg['resolution'] = span / cells.shape[1]
         values = np.where(cells >= 2, 0.0, np.where(cells == 1, 1.0, 0.5))
         extent = (cfg['origin_x'], cfg['origin_x'] + cfg['width'] * cfg['resolution'],
                   cfg['origin_y'], cfg['origin_y'] + cfg['height'] * cfg['resolution'])
         if not hasattr(self, 'map_image'):
-            self.map_image = self.ax.imshow(values, origin='lower', extent=extent, cmap='gray', vmin=0, vmax=1)
+            self.map_image = self.ax.imshow(values, origin='lower', extent=extent,
+                                            cmap='gray', vmin=0, vmax=1, interpolation='nearest')
             self.box_artist = PatchCollection([], facecolor='none', edgecolor='#ff9e00', linewidth=1.0)
             self.ax.add_collection(self.box_artist)
-            self.pose_dot, = self.ax.plot([], [], 'ro', markersize=4)
-            self.pose_arrow = None
+            self.pose_dot, = self.ax.plot([], [], 'ro', markersize=4, zorder=5)
+            self.pose_heading, = self.ax.plot([], [], color='red', linewidth=2, zorder=5)
             self.ax.set_xlim(extent[:2]); self.ax.set_ylim(extent[2:])
             self.ax.set_xlabel('X (m)'); self.ax.set_ylabel('Y (m)'); self.ax.set_aspect('equal')
             self._last_extent = extent
@@ -391,10 +393,14 @@ class RealMappingWindow:
                            (x1-x0) * cfg['resolution'], (y1-y0) * cfg['resolution'])
                  for x0, y0, x1, y1 in obstacle_boxes(cells == 2)]
         self.box_artist.set_paths(boxes)
-        if self.pose_arrow is not None: self.pose_arrow.remove(); self.pose_arrow = None
         self.pose_dot.set_data([pose[0]] if pose else [], [pose[1]] if pose else [])
         if pose:
-            self.pose_arrow = self.ax.arrow(pose[0], pose[1], 0.2*math.cos(pose[2]), 0.2*math.sin(pose[2]), color='red', head_width=.06)
+            self.pose_heading.set_data(
+                [pose[0], pose[0] + 0.45 * math.cos(pose[2])],
+                [pose[1], pose[1] + 0.45 * math.sin(pose[2])]
+            )
+        else:
+            self.pose_heading.set_data([], [])
         self.canvas.draw_idle()
 
     def disconnect(self):

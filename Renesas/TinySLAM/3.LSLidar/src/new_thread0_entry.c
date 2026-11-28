@@ -133,7 +133,7 @@ void new_thread0_entry(void *pvParameters)
         App_Navigation_Poll();
 
         // 地图快照只用于电脑端显示，拔掉 USB 后这次调用会直接返回失败，不阻塞
-        if (++map_divider >= 10) {
+        if (++map_divider >= 12) {
             map_divider = 0;
             App_BuildMap_PublishSnapshot();
         }

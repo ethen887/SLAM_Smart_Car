@@ -119,18 +119,18 @@ int main(void)
     App_BuildMap_SetSlamEnabled(false);
     Pose robot = {9, 9, 9};
     assert(!App_BuildMap_GetRobotPose(&robot) && robot.x == 9);
-    assert(g_build_map.c.width == 300 && g_build_map.c.height == 300);
+    assert(g_build_map.c.width == 600 && g_build_map.c.height == 600);
     assert(g_build_map.c.resolution > 0.0399f && g_build_map.c.resolution < 0.0401f);
-    assert(g_build_map.c.origin_x == -6.0f && g_build_map.c.origin_y == -6.0f);
+    assert(g_build_map.c.origin_x == -12.0f && g_build_map.c.origin_y == -12.0f);
     App_BuildMap_OnPoints(&point, 1, NULL);
     assert(g_build_map_skipped_no_pose == 1 && g_build_map_frames == 0);
     g_robot_pose_valid = true;
     Stm32PoseDef pose = {0};
     App_BuildMap_OnPoints(&point, 1, &pose);
     assert(g_build_map_frames == 1);
-    assert(g_build_map_cells[150 * 300 + 162].observed);
-    assert(g_build_map_cells[150 * 300 + 162].log_odds > 0);
-    assert(g_build_map_cells[150 * 300 + 156].log_odds < 0);
+    assert(g_build_map_cells[300 * 600 + 312].observed);
+    assert(g_build_map_cells[300 * 600 + 312].log_odds > 0);
+    assert(g_build_map_cells[300 * 600 + 306].log_odds < 0);
 
     /* Fixed obstacle at world +X: as the vehicle turns 90 degrees left,
      * a clockwise-positive N10 angle advances from 0 to 90 degrees. */
@@ -141,12 +141,15 @@ int main(void)
     wall.angle = 9000;
     App_BuildMap_OnPoints(&wall, 1, &pose);
     assert(g_build_map_frames == 2);
-    assert(g_build_map_cells[150 * 300 + 162].log_odds > 1.6f);
-    for (int y=150; y<152; ++y) for (int x=162; x<164; ++x) {
-        g_build_map_cells[y*300+x].observed=1; g_build_map_cells[y*300+x].log_odds=1;
+    assert(g_build_map_cells[300 * 600 + 312].log_odds > 1.6f);
+    for (int y = 300; y < 304; ++y) {
+        for (int x = 312; x < 316; ++x) {
+            g_build_map_cells[y * 600 + x].observed = 1;
+            g_build_map_cells[y * 600 + x].log_odds = 1;
+        }
     }
     App_BuildMap_PublishSnapshot();
-    assert(snapshot_size == 22525 && snapshot[4] == 'M' && snapshot[5] == 5);
+    assert(snapshot_size == 22525 && snapshot[4] == 'M' && snapshot[5] == 6);
     uint16_t checksum=0xffff;
     for (unsigned i=2;i<snapshot_size-2;i++) {
         checksum^=snapshot[i];
@@ -158,9 +161,9 @@ int main(void)
     App_BuildMap_PublishSnapshot(); assert(g_build_map.marks[0]==0x7b);
     tx_available=true;
 
-    unsigned hit_index = 150U * 300U + 162U;
-    assert(((snapshot[23 + hit_index / 4U] >> ((hit_index % 4U) * 2U)) & 3U) == 2U);
-    assert(g_build_map_obstacles[hit_index]);
+    unsigned snap_index = 150U * BUILD_MAP_SNAPSHOT_WIDTH + 156U;
+    assert(((snapshot[23 + snap_index / 4U] >> ((snap_index % 4U) * 2U)) & 3U) == 2U);
+    unsigned hit_index = 300U * BUILD_MAP_WIDTH + 312U;
     /* A snapshot reuses marks; the next map update must clear them again. */
     float previous = g_build_map_cells[hit_index].log_odds;
     App_BuildMap_OnPoints(&wall, 1, &pose);
@@ -206,19 +209,19 @@ int main(void)
     assert(classified[10*20+10] == 2); /* Diagonal long wall stays occupied. */
     assert(classified[3*20+15] == 1); /* Compact object remains an obstacle. */
 
-    /* Connected component spans IDs above UINT16_MAX on the 300x300 map. */
+    /* Connected component spans IDs above UINT16_MAX on the 600x600 map. */
     static uint8_t large_mask[BUILD_MAP_CELLS], large_visited[BUILD_MAP_CELLS];
     static uint32_t large_queue[BUILD_MAP_CELLS];
-    for (int xx=10;xx<290;xx++) large_mask[290*300+xx]=1;
-    assert(map_classify_walls(large_mask,300,300,BUILD_MAP_RESOLUTION,large_visited,large_queue,BUILD_MAP_CELLS)==0);
-    assert(large_mask[290*300+280]==2 && large_queue[0]>UINT16_MAX);
+    for (int xx=10;xx<290;xx++) large_mask[290*BUILD_MAP_WIDTH+xx]=1;
+    assert(map_classify_walls(large_mask,BUILD_MAP_WIDTH,BUILD_MAP_HEIGHT,BUILD_MAP_RESOLUTION,large_visited,large_queue,BUILD_MAP_CELLS)==0);
+    assert(large_mask[290*BUILD_MAP_WIDTH+280]==2 && large_queue[0]>UINT16_MAX);
 
     /* MCU can start while STM32 odometry is already far from its origin. */
     App_BuildMap_Init();
     pose = (Stm32PoseDef){.x = 7.0f, .y = -5.0f, .yaw = 0};
     g_lidar_offset_x_m = 0.5f;
     App_BuildMap_OnPoints(&point, 1, &pose);
-    assert(g_build_map_cells[150 * 300 + 162].log_odds > 0);
+    assert(g_build_map_cells[300 * 600 + 312].log_odds > 0);
     App_BuildMap_PublishSnapshot();
     float x, y;
     memcpy(&x, snapshot + 10, 4); memcpy(&y, snapshot + 14, 4);

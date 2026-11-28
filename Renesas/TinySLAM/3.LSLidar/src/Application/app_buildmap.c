@@ -13,13 +13,13 @@
 #define MAP_HEIGHT BUILD_MAP_HEIGHT
 #define DEGREE_001_TO_RAD (0.017453292519943295f / 100.0f)
 
-#define SLAM_BOARD_MAX_KEYFRAMES 256U
+#define SLAM_BOARD_MAX_KEYFRAMES 384U
 #define SLAM_BOARD_MAX_EDGES (SLAM_BOARD_MAX_KEYFRAMES * 3U)
 #define SLAM_BOARD_MAX_PENDING 16U
 #define SLAM_BOARD_SDRAM_ADDR 0x68000000UL
-#define SLAM_BOARD_SDRAM_LIMIT (8UL * 1024UL * 1024UL)
+#define SLAM_BOARD_SDRAM_LIMIT (28UL * 1024UL * 1024UL)
 
-/** @brief 集中放置于片外 SDRAM（0x68000000）的冷数据与后台工作区（约 5.8 MB）。 */
+/** @brief 集中放置于片外 SDRAM（0x68000000）的大地图、规划与后台工作区（约 19 MB）。 */
 typedef struct {
     Cell front_cells[BUILD_MAP_CELLS]; /**< 首字段保持 0x68000000，兼容既有调试读取习惯。 */
     Cell back_cells[BUILD_MAP_CELLS];
@@ -28,6 +28,12 @@ typedef struct {
     uint8_t loop_marks[BUILD_MAP_CELLS];
     uint8_t loop_lik_fine[BUILD_MAP_CELLS];
     uint8_t loop_lik_coarse[BUILD_MAP_CELLS];
+    uint8_t plan_costs[BUILD_MAP_CELLS];
+    uint8_t plan_marks[BUILD_MAP_CELLS];
+    union {
+        uint32_t wall_queue[BUILD_MAP_CELLS];
+        float potential[BUILD_MAP_CELLS];
+    } plan_scratch;
     SlamKeyframe keyframes[SLAM_BOARD_MAX_KEYFRAMES];
     Pose opt_poses[SLAM_BOARD_MAX_KEYFRAMES];
     SlamGraphEdge edges[SLAM_BOARD_MAX_EDGES];
@@ -45,7 +51,7 @@ typedef struct {
     SlamEngine engine;
 } SlamSdramPool;
 
-/** @brief 放置于片内高速 SRAM 的前端高频热缓冲区（约 294 KB），避免 CSM 匹配频繁读写未开 Cache 的片外 SDRAM。 */
+/** @brief 放置于片内高速 SRAM 的前端高频热缓冲区（约 1.07 MB），避免 CSM 匹配频繁读写未开 Cache 的片外 SDRAM。 */
 typedef struct {
     uint8_t front_marks[BUILD_MAP_CELLS];
     uint8_t front_lik_fine[BUILD_MAP_CELLS];
@@ -56,6 +62,9 @@ typedef struct {
 } SlamFastSramPool;
 
 typedef char slam_sdram_pool_size_check[(sizeof(SlamSdramPool) <= SLAM_BOARD_SDRAM_LIMIT) ? 1 : -1];
+typedef char slam_snapshot_dim_check[
+    (BUILD_MAP_WIDTH == BUILD_MAP_SNAPSHOT_WIDTH * BUILD_MAP_SNAPSHOT_STEP &&
+     BUILD_MAP_HEIGHT == BUILD_MAP_SNAPSHOT_HEIGHT * BUILD_MAP_SNAPSHOT_STEP) ? 1 : -1];
 
 #if defined(__arm__)
 static SlamSdramPool *const s_sdram_pool = (SlamSdramPool *)SLAM_BOARD_SDRAM_ADDR;
@@ -67,14 +76,10 @@ static SlamFastSramPool s_fast_sram;
 
 Map g_build_map;
 Cell *g_build_map_cells = NULL;
-static uint8_t map_marks[MAP_WIDTH * MAP_HEIGHT];
-uint8_t g_build_map_obstacles[MAP_WIDTH * MAP_HEIGHT];
-#define close_scratch map_marks
-/** @brief 连通域分类与规划互斥，按当前用途以原类型访问。 */
-static union {
-    uint32_t wall_queue[BUILD_MAP_CELLS];
-    float potential[BUILD_MAP_CELLS];
-} map_scratch;
+uint8_t *g_build_map_obstacles = NULL;
+static uint8_t snap_obs[BUILD_MAP_SNAPSHOT_CELLS];
+static uint8_t snap_scratch[BUILD_MAP_SNAPSHOT_CELLS];
+static uint8_t snap_seen_bits[(BUILD_MAP_SNAPSHOT_CELLS + 7U) / 8U];
 
 static Pose last_map_pose;
 static bool have_map_pose;
@@ -97,6 +102,8 @@ float g_lidar_offset_x_m = 0.0f, g_lidar_offset_y_m = 0.0f, g_lidar_yaw_rad = 0.
 float g_lidar_angle_sign = -1.0f;
 static bool map_ready;
 static bool slam_enabled = true;
+static AppBuildMapRayObserver ray_observer;
+static void *ray_observer_ctx;
 
 /** @brief 同步前台地图句柄、Cell 指针与调试观测统计。 */
 static void sync_front_view(void)
@@ -114,45 +121,114 @@ static void sync_front_view(void)
 
 void App_BuildMap_BorrowPlanBuffers(BuildMapPlanBuffers *buffers)
 {
-    *buffers = (BuildMapPlanBuffers){g_build_map_obstacles, map_marks, map_scratch.potential};
+    *buffers = (BuildMapPlanBuffers){
+        s_sdram_pool->plan_costs,
+        s_sdram_pool->plan_marks,
+        s_sdram_pool->plan_scratch.potential
+    };
 }
 
-static inline unsigned encode_snapshot_cell(uint8_t obstacle, Cell cell)
+static inline unsigned encode_snapshot_val(uint8_t obstacle, bool observed)
 {
     if (obstacle) {
         return (obstacle == 2U) ? 3U : 2U;
     }
-    return cell.observed ? 1U : 0U;
+    return observed ? 1U : 0U;
 }
 
-/* Authoritative binary snapshot: versioned header, pose, packed 2-bit cells,
- * and CRC. 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
+/* Authoritative binary snapshot (protocol v6: 300x300 covering 24 m x 24 m via 2x2 downsample).
+ * 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
 void App_BuildMap_PublishSnapshot(void)
 {
-    enum { HEADER_SIZE = 19, CELLS_SIZE = MAP_WIDTH * MAP_HEIGHT / 4,
-           PAYLOAD_SIZE = HEADER_SIZE + CELLS_SIZE };
+    enum {
+        SW = BUILD_MAP_SNAPSHOT_WIDTH,
+        SH = BUILD_MAP_SNAPSHOT_HEIGHT,
+        HEADER_SIZE = 19,
+        CELLS_SIZE = BUILD_MAP_SNAPSHOT_CELLS / 4,
+        PAYLOAD_SIZE = HEADER_SIZE + CELLS_SIZE
+    };
     static uint8_t packet[4 + PAYLOAD_SIZE + 2];
     /* Do not spend a full-grid pass preparing a snapshot USB cannot accept. */
-    if (!map_ready || !UsbSerial_can_send(sizeof(packet))) return;
+    if (!map_ready || !g_build_map_cells || !UsbSerial_can_send(sizeof(packet))) return;
     uint64_t t0 = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
-    if (map_close_obstacles(&g_build_map, g_build_map_obstacles,
-                                          close_scratch, MAP_WIDTH * MAP_HEIGHT)) return;
-    if (map_classify_walls(g_build_map_obstacles, MAP_WIDTH, MAP_HEIGHT, g_build_map.c.resolution,
-                           close_scratch, map_scratch.wall_queue, MAP_WIDTH * MAP_HEIGHT)) return;
+
+    /* Pass 1: 单遍顺序读片外 SDRAM (600x600 -> 300x300 保障降采样，未观测格跳过 log_odds 读取)。 */
+    memset(snap_seen_bits, 0, sizeof(snap_seen_bits));
+    const Cell *cells = g_build_map_cells;
+    for (unsigned sy = 0; sy < SH; ++sy) {
+        const Cell *row0 = &cells[(sy * 2U) * MAP_WIDTH];
+        const Cell *row1 = &cells[(sy * 2U + 1U) * MAP_WIDTH];
+        const unsigned sbase = sy * SW;
+        for (unsigned sx = 0; sx < SW; ++sx) {
+            const unsigned x0 = sx * 2U;
+            const uint8_t o00 = row0[x0].observed;
+            const uint8_t o01 = row0[x0 + 1U].observed;
+            const uint8_t o10 = row1[x0].observed;
+            const uint8_t o11 = row1[x0 + 1U].observed;
+            const unsigned si = sbase + sx;
+            if ((uint8_t)(o00 | o01 | o10 | o11) == 0U) {
+                snap_obs[si] = 0U;
+                continue;
+            }
+            snap_seen_bits[si >> 3U] |= (uint8_t)(1U << (si & 7U));
+            const bool occ = (o00 && row0[x0].log_odds > 0.0f) ||
+                             (o01 && row0[x0 + 1U].log_odds > 0.0f) ||
+                             (o10 && row1[x0].log_odds > 0.0f) ||
+                             (o11 && row1[x0 + 1U].log_odds > 0.0f);
+            snap_obs[si] = occ ? 1U : 0U;
+        }
+    }
+
+    /* Pass 2: 全片内 SRAM 300x300 Execute 2x2 morphological closing (dilate -> erode). */
+    for (unsigned y = 0; y < SH; ++y) {
+        const uint8_t *cur = &snap_obs[y * SW];
+        const uint8_t *prev = (y > 0U) ? &snap_obs[(y - 1U) * SW] : NULL;
+        uint8_t *dst = &snap_scratch[y * SW];
+        dst[0] = (uint8_t)(cur[0] | (prev ? prev[0] : 0U));
+        for (unsigned x = 1; x < SW; ++x) {
+            uint8_t value = (uint8_t)(cur[x] | cur[x - 1U]);
+            if (prev) value = (uint8_t)(value | prev[x] | prev[x - 1U]);
+            dst[x] = value ? 1U : 0U;
+        }
+    }
+    for (unsigned y = 0; y < SH; ++y) {
+        const uint8_t *cur = &snap_scratch[y * SW];
+        const uint8_t *next = (y + 1U < SH) ? &snap_scratch[(y + 1U) * SW] : NULL;
+        uint8_t *dst = &snap_obs[y * SW];
+        for (unsigned x = 0; x + 1U < SW; ++x) {
+            uint8_t value = (uint8_t)(cur[x] & cur[x + 1U]);
+            if (next) value = (uint8_t)(value & next[x] & next[x + 1U]);
+            dst[x] = value;
+        }
+        uint8_t edge = cur[SW - 1U];
+        if (next) edge = (uint8_t)(edge & next[SW - 1U]);
+        dst[SW - 1U] = edge;
+    }
+
+    if (map_classify_walls(snap_obs, SW, SH,
+                           g_build_map.c.resolution * (float)BUILD_MAP_SNAPSHOT_STEP,
+                           snap_scratch, s_sdram_pool->plan_scratch.wall_queue,
+                           BUILD_MAP_SNAPSHOT_CELLS)) {
+        return;
+    }
+
+    /* Pass 3: 从片内 SRAM 打包压缩，不再重复跨总线读取片外 SDRAM。 */
     packet[0] = 0xa5; packet[1] = 0x5a;
     packet[2] = (uint8_t)PAYLOAD_SIZE; packet[3] = (uint8_t)(PAYLOAD_SIZE >> 8);
-    packet[4] = 'M'; packet[5] = 5;
+    packet[4] = 'M'; packet[5] = 6;
     memcpy(packet + 6, &g_build_map_frames, 4);
     memcpy(packet + 10, &last_map_pose.x, 4);
     memcpy(packet + 14, &last_map_pose.y, 4);
     memcpy(packet + 18, &last_map_pose.theta, 4);
     packet[22] = have_map_pose ? 1U : 0U;
     for (unsigned bi = 0; bi < CELLS_SIZE; ++bi) {
-        unsigned i = bi * 4U;
-        unsigned v0 = encode_snapshot_cell(g_build_map_obstacles[i], g_build_map_cells[i]);
-        unsigned v1 = encode_snapshot_cell(g_build_map_obstacles[i + 1U], g_build_map_cells[i + 1U]);
-        unsigned v2 = encode_snapshot_cell(g_build_map_obstacles[i + 2U], g_build_map_cells[i + 2U]);
-        unsigned v3 = encode_snapshot_cell(g_build_map_obstacles[i + 3U], g_build_map_cells[i + 3U]);
+        const unsigned i = bi * 4U;
+        const uint8_t bits = snap_seen_bits[bi >> 1U];
+        const unsigned shift = (bi & 1U) * 4U;
+        const unsigned v0 = encode_snapshot_val(snap_obs[i],      ((bits >> shift) & 1U) != 0U);
+        const unsigned v1 = encode_snapshot_val(snap_obs[i + 1U], ((bits >> (shift + 1U)) & 1U) != 0U);
+        const unsigned v2 = encode_snapshot_val(snap_obs[i + 2U], ((bits >> (shift + 2U)) & 1U) != 0U);
+        const unsigned v3 = encode_snapshot_val(snap_obs[i + 3U], ((bits >> (shift + 3U)) & 1U) != 0U);
         packet[23U + bi] = (uint8_t)(v0 | (v1 << 2U) | (v2 << 4U) | (v3 << 6U));
     }
     static const uint16_t crc_table[16] = {
@@ -223,11 +299,14 @@ void App_BuildMap_Init(void)
     have_map_anchor = false;
     map_anchor_x = map_anchor_y = 0.0f;
     last_map_pose = (Pose){0};
-    memset(g_build_map_obstacles, 0, sizeof(g_build_map_obstacles));
-    memset(map_marks, 0, sizeof(map_marks));
-
     SlamSdramPool *pool = s_sdram_pool;
     SlamFastSramPool *fast = &s_fast_sram;
+    g_build_map_obstacles = pool->plan_costs;
+    memset(pool->plan_costs, 0, sizeof(pool->plan_costs));
+    memset(pool->plan_marks, 0, sizeof(pool->plan_marks));
+    memset(snap_obs, 0, sizeof(snap_obs));
+    memset(snap_scratch, 0, sizeof(snap_scratch));
+    memset(snap_seen_bits, 0, sizeof(snap_seen_bits));
     SlamWorkspace ws = {
         .front_cells = pool->front_cells,
         .front_marks = fast->front_marks,
@@ -290,6 +369,12 @@ void App_BuildMap_SetLocalizationMode(bool localization_only)
     if (!map_ready) return;
     Slam_SetMode(&s_sdram_pool->engine,
                  localization_only ? SLAM_MODE_LOCALIZATION : SLAM_MODE_MAPPING);
+}
+
+void App_BuildMap_SetRayObserver(AppBuildMapRayObserver observer, void *ctx)
+{
+    ray_observer = observer;
+    ray_observer_ctx = ctx;
 }
 
 bool App_BuildMap_BackendHasWork(void)
@@ -368,6 +453,9 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             g_build_map_frames++;
             last_map_pose = pose;
             have_map_pose = true;
+            if (ray_observer) {
+                ray_observer(pose, rays, valid, ray_observer_ctx);
+            }
             if (g_build_map_send_raw_rays) {
                 App_BuildMap_Send(&pose, rays, (uint8_t)valid);
             }
@@ -397,6 +485,9 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             send_pose = corrected;
             g_build_map_frames++;
         }
+    }
+    if (ray_observer) {
+        ray_observer(send_pose, rays, valid, ray_observer_ctx);
     }
     if (g_build_map_send_raw_rays) {
         App_BuildMap_Send(&send_pose, rays, (uint8_t)valid);

@@ -4,10 +4,11 @@
 /**
  * @brief 自检覆盖的范围（字节）。
  *
- * @details 覆盖 SlamSdramPool 完整工作区（~6.1 MB）并留出余量，按 4 KB 步长
- *          取样测试前 8 MB 空间，足以覆盖行、列与 bank 高位地址线，上电耗时 < 1 ms。
+ * @details 覆盖 SlamSdramPool 完整工作区（最大约 20 MB），按 4 KB 步长
+ *          取样测试前 24 MB 空间（W9825G6KH-6 总容量 32 MB），足以覆盖行、
+ *          列与 bank 高位地址线，上电耗时 < 2 ms。
  */
-#define SDRAM_TEST_BYTES (8UL * 1024UL * 1024UL)
+#define SDRAM_TEST_BYTES (24UL * 1024UL * 1024UL)
 
 /** @brief 取样步长（字节），4 KB 一跳。 */
 #define SDRAM_TEST_STRIDE 4096UL

@@ -1,7 +1,7 @@
 #ifndef __NAV_PATH_H__
 #define __NAV_PATH_H__  
 
-#define NAV_PATH_MAX_POINTS 1000 // 最大路径点数量
+#define NAV_PATH_MAX_POINTS 1500 // 最大路径点数量
 
 #include <stdint.h>
 #include <stdbool.h>

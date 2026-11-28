@@ -1,5 +1,5 @@
 /** @file app_navigation_plan.c
- *  @brief 为 NavFn 准备车载工作区，校验输出路线的车体足迹。
+ *  @brief 为 NavFn 准备车载工作区，整合滚动局部动态障碍层并校验车体足迹。
  */
 #include "app_navigation_plan.h"
 #include "app_buildmap.h"
@@ -9,12 +9,29 @@
 
 NavVelocityProfile g_nav_profile;
 NavVelocityProfileConfig g_nav_vel_config;
+NavLocalMap g_nav_local_map;
+NavLocalMapConfig g_nav_local_map_cfg;
+bool g_nav_dynamic_avoid_enabled = true;
 static NavPathPoint smooth_orig[NAV_PATH_MAX_POINTS];
 
 static void ensure_vel_config(void)
 {
     if (g_nav_vel_config.max_linear_vel_mps <= 0.0f) {
         NavVelocityProfile_DefaultConfig(&g_nav_vel_config);
+    }
+}
+
+static void ensure_local_map_ready(void)
+{
+    if (g_nav_local_map_cfg.resolution <= 0.0f) {
+        NavLocalMap_DefaultConfig(&g_nav_local_map_cfg);
+    }
+    const float res = (g_build_map.c.resolution > 0.0f) ? g_build_map.c.resolution : BUILD_MAP_RESOLUTION;
+    const float ox = (g_build_map.c.width > 0) ? g_build_map.c.origin_x : BUILD_MAP_ORIGIN_X;
+    const float oy = (g_build_map.c.height > 0) ? g_build_map.c.origin_y : BUILD_MAP_ORIGIN_Y;
+    g_nav_local_map_cfg.resolution = res;
+    if (!g_nav_local_map.initialized) {
+        NavLocalMap_Init(&g_nav_local_map, ox, oy, &g_nav_local_map_cfg);
     }
 }
 
@@ -28,7 +45,7 @@ __attribute__((section(".dtcm_noinit")))
 #endif
 static uint32_t queues[3][NAVFN_QUEUE_SIZE];
 
-NavFootprint App_NavigationPlan_CheckFootprint(float x, float y)
+static NavFootprint check_static_footprint(float x, float y)
 {
     const Map *map = &g_build_map;
     float gx = (x - map->c.origin_x) / map->c.resolution;
@@ -50,6 +67,83 @@ NavFootprint App_NavigationPlan_CheckFootprint(float x, float y)
     return NAV_FOOTPRINT_CLEAR;
 }
 
+static NavLocalStaticState query_static_cell(int gx, int gy, void *ctx)
+{
+    (void)ctx;
+    const Map *map = &g_build_map;
+    if (!map->cells || gx < 0 || gy < 0 || gx >= map->c.width || gy >= map->c.height) {
+        return NAV_LOCAL_STATIC_OUTSIDE;
+    }
+    const Cell *cell = &map->cells[gy * map->c.width + gx];
+    if (cell->observed && cell->log_odds >= OCCUPIED_LOG_ODDS) {
+        return NAV_LOCAL_STATIC_OCCUPIED;
+    }
+    return NAV_LOCAL_STATIC_FREE;
+}
+
+void App_NavigationPlan_ResetLocalMap(void)
+{
+    g_nav_local_map.initialized = false;
+    ensure_local_map_ready();
+    NavLocalMap_Reset(&g_nav_local_map);
+}
+
+void App_NavigationPlan_ClearLocalDynamic(void)
+{
+    ensure_local_map_ready();
+    NavLocalMap_ClearDynamic(&g_nav_local_map);
+}
+
+void App_NavigationPlan_SyncLocalMap(Pose pose, uint32_t now_ms, bool force_static)
+{
+    ensure_local_map_ready();
+    NavLocalMap_SyncStatic(&g_nav_local_map, pose, query_static_cell, NULL, force_static);
+    NavLocalMap_RebuildDynamic(&g_nav_local_map, now_ms);
+}
+
+void App_NavigationPlan_OnLidarRays(Pose pose, const Ray *rays, int count, uint32_t now_ms)
+{
+    ensure_local_map_ready();
+    NavLocalMap_SyncStatic(&g_nav_local_map, pose, query_static_cell, NULL, false);
+    NavLocalMap_UpdateRays(&g_nav_local_map, pose, rays, count, now_ms);
+}
+
+uint8_t App_NavigationPlan_QueryFusedCost(float x, float y)
+{
+    if (g_nav_local_map.initialized && g_nav_local_map.has_origin) {
+        bool in_window = false;
+        const uint8_t cost = NavLocalMap_GetFusedCost(&g_nav_local_map, x, y, &in_window);
+        if (in_window) {
+            return g_nav_dynamic_avoid_enabled ? cost : g_nav_local_map.static_cost[
+                ((int)floorf((y - g_nav_local_map.global_origin_y) / g_nav_local_map.cfg.resolution) -
+                 g_nav_local_map.origin_gy) * NAV_LOCAL_MAP_SIZE +
+                ((int)floorf((x - g_nav_local_map.global_origin_x) / g_nav_local_map.cfg.resolution) -
+                 g_nav_local_map.origin_gx)];
+        }
+    }
+    const NavFootprint fp = check_static_footprint(x, y);
+    if (fp == NAV_FOOTPRINT_OUTSIDE) return NAV_COST_UNKNOWN;
+    if (fp == NAV_FOOTPRINT_BLOCKED) return NAV_COST_INSCRIBED;
+    return NAV_COST_FREE;
+}
+
+uint8_t App_NavigationPlan_QueryDynamicCost(float x, float y)
+{
+    if (!g_nav_dynamic_avoid_enabled || !g_nav_local_map.initialized) return NAV_COST_FREE;
+    return NavLocalMap_GetDynamicCost(&g_nav_local_map, x, y);
+}
+
+NavFootprint App_NavigationPlan_CheckFootprint(float x, float y)
+{
+    const NavFootprint fp = check_static_footprint(x, y);
+    if (fp != NAV_FOOTPRINT_CLEAR) return fp;
+    if (g_nav_dynamic_avoid_enabled && g_nav_local_map.initialized &&
+        NavLocalMap_GetDynamicCost(&g_nav_local_map, x, y) >= NAV_COST_INSCRIBED) {
+        return NAV_FOOTPRINT_BLOCKED;
+    }
+    return NAV_FOOTPRINT_CLEAR;
+}
+
 NavFootprint App_NavigationPlan_CheckSegment(float x, float y, float to_x, float to_y)
 {
     NavFootprint check = App_NavigationPlan_CheckFootprint(x, y);
@@ -66,20 +160,43 @@ NavFootprint App_NavigationPlan_CheckSegment(float x, float y, float to_x, float
     return NAV_FOOTPRINT_CLEAR;
 }
 
-/** @brief 检查路径各段，包括精确起终点。 */
-static NavFootprint path_clear(const NavPath *path)
+static NavFootprint check_segment_static_only(float x, float y, float to_x, float to_y)
 {
-    NavFootprint check = App_NavigationPlan_CheckFootprint(path->points[0].x, path->points[0].y);
+    NavFootprint check = check_static_footprint(x, y);
+    if (check != NAV_FOOTPRINT_CLEAR) return check;
+    check = check_static_footprint(to_x, to_y);
+    if (check != NAV_FOOTPRINT_CLEAR) return check;
+    float dx = to_x - x, dy = to_y - y;
+    unsigned samples = (unsigned)ceilf(hypotf(dx, dy) / (BUILD_MAP_RESOLUTION * 0.5f));
+    for (unsigned i = 1; i < samples; ++i) {
+        float t = (float)i / (float)samples;
+        check = check_static_footprint(x + t * dx, y + t * dy);
+        if (check != NAV_FOOTPRINT_CLEAR) return check;
+    }
+    return NAV_FOOTPRINT_CLEAR;
+}
+
+/** @brief 检查路径各段，包括精确起终点（支持静态单层或融合层模式）。 */
+static NavFootprint path_clear_mode(const NavPath *path, bool include_local)
+{
+    NavFootprint check = include_local
+                             ? App_NavigationPlan_CheckFootprint(path->points[0].x, path->points[0].y)
+                             : check_static_footprint(path->points[0].x, path->points[0].y);
     for (int i = 1; i < path->count; ++i) {
         if (check != NAV_FOOTPRINT_CLEAR) break;
         const NavPathPoint *a = &path->points[i - 1], *b = &path->points[i];
-        check = App_NavigationPlan_CheckSegment(a->x, a->y, b->x, b->y);
+        check = include_local
+                    ? App_NavigationPlan_CheckSegment(a->x, a->y, b->x, b->y)
+                    : check_segment_static_only(a->x, a->y, b->x, b->y);
     }
     return check;
 }
 
-NavPlanResult App_NavigationPlan_Create(float x, float y, NavPath *path)
+NavPlanResult App_NavigationPlan_CreateWithLocal(float x, float y, bool include_local, NavPath *path)
 {
+    if (!path) return NAV_PLAN_INVALID_INPUT;
+    path->count = 0;
+
     static float line[BUILD_MAP_WIDTH], breakpoints[BUILD_MAP_WIDTH + 1];
     static int sites[BUILD_MAP_WIDTH];
     static uint8_t lut[1002]; /**< 0.36 m 膨胀半径按 0.04 m 栅格向上取整后的查表空间。 */
@@ -90,37 +207,46 @@ NavPlanResult App_NavigationPlan_Create(float x, float y, NavPath *path)
         .cost_scaling_factor = 10.0f
     };
     const NavFnConfig config = {.allow_unknown = false};
+    Pose start;
+    if (!App_BuildMap_GetRobotPose(&start)) return NAV_PLAN_NO_POSE;
+
     BuildMapPlanBuffers buffers;
     App_BuildMap_BorrowPlanBuffers(&buffers);
-    AppGlobalPlanWorkspace work = {
-        .costs = buffers.costs, .cost_capacity = BUILD_MAP_CELLS,
-        .inflation = {buffers.potential, BUILD_MAP_CELLS, line, sites, breakpoints,
-                      BUILD_MAP_WIDTH, lut, sizeof(lut)},
-        .navfn = {buffers.potential, buffers.pending, BUILD_MAP_CELLS,
-                  {queues[0], queues[1], queues[2]}, NAVFN_QUEUE_SIZE}
+    NavInflationWorkspace inflation_ws = {
+        buffers.potential, BUILD_MAP_CELLS, line, sites, breakpoints,
+        BUILD_MAP_WIDTH, lut, sizeof(lut)
     };
-    NavPlanResult result = App_GlobalPlan_Create((Pose){x, y, 0.0f}, &costs, &config, &work, path);
-    if (result != NAV_PLAN_OK) return result;
+    NavFnWorkspace navfn_ws = {
+        buffers.potential, buffers.pending, BUILD_MAP_CELLS,
+        {queues[0], queues[1], queues[2]}, NAVFN_QUEUE_SIZE
+    };
 
-    const NavCostmap costmap_view = {
-        .width = g_build_map.c.width,
-        .height = g_build_map.c.height,
-        .resolution = g_build_map.c.resolution,
-        .origin_x = g_build_map.c.origin_x,
-        .origin_y = g_build_map.c.origin_y,
-        .costs = buffers.costs
-    };
+    NavCostmap costmap_view;
+    if (!NavCostmap_Build(&g_build_map, &costs, buffers.costs, BUILD_MAP_CELLS,
+                          &inflation_ws, &costmap_view)) {
+        return NAV_PLAN_COSTMAP_ERROR;
+    }
+    if (include_local && g_nav_dynamic_avoid_enabled && g_nav_local_map.initialized) {
+        NavLocalMap_OverlayOnCostmap(&g_nav_local_map, buffers.costs,
+                                     costmap_view.width, costmap_view.height,
+                                     costmap_view.resolution,
+                                     costmap_view.origin_x, costmap_view.origin_y);
+    }
+
+    NavPlanResult result = NavFn_Plan(&costmap_view, start, (Pose){x, y, 0.0f},
+                                      &config, &navfn_ws, path);
+    if (result != NAV_PLAN_OK) return result;
 
     NavPathSmootherConfig smooth_cfg;
     NavPathSmoother_DefaultConfig(&smooth_cfg);
     const bool smoothed = NavPathSmoother_Smooth(
         path, &costmap_view, &smooth_cfg, smooth_orig, NAV_PATH_MAX_POINTS);
 
-    NavFootprint check = path_clear(path);
+    NavFootprint check = path_clear_mode(path, include_local);
     if (check != NAV_FOOTPRINT_CLEAR && smoothed && path->count > 0) {
         /* 若平滑后任何微段触发足迹碰障，回退到原始无碰撞 NavFn 折线。 */
         memcpy(path->points, smooth_orig, (size_t)path->count * sizeof(NavPathPoint));
-        check = path_clear(path);
+        check = path_clear_mode(path, include_local);
     }
     if (check != NAV_FOOTPRINT_CLEAR) {
         path->count = 0;
@@ -138,4 +264,9 @@ NavPlanResult App_NavigationPlan_Create(float x, float y, NavPath *path)
         return NAV_PLAN_INVALID_INPUT;
     }
     return NAV_PLAN_OK;
+}
+
+NavPlanResult App_NavigationPlan_Create(float x, float y, NavPath *path)
+{
+    return App_NavigationPlan_CreateWithLocal(x, y, false, path);
 }
