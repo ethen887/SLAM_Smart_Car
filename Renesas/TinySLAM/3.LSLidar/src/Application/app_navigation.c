@@ -240,10 +240,13 @@ void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms)
     const float tolerance = (g_navigation_state == NAV_STOPPED && target > 0U)
                                 ? RESUME_TOLERANCE_M
                                 : START_TOLERANCE_M;
+    const bool rescue_from_obstacle = (g_navigation_state == NAV_STOPPED &&
+                                       g_navigation_error == NAV_OBSTACLE);
     last_command = NAV_USB_REMOTE;
     if (!App_BuildMap_GetRobotPose(&pose)) {
         g_navigation_error = NAV_NO_POSE;
-    } else if (hypotf(pose.x - anchor->x, pose.y - anchor->y) > tolerance) {
+    } else if (!rescue_from_obstacle &&
+               hypotf(pose.x - anchor->x, pose.y - anchor->y) > tolerance) {
         halt(NAV_STOPPED, NAV_START_MOVED);
         return;
     } else {
@@ -255,6 +258,9 @@ void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms)
             pose,
             g_timestamp_ready ? (uint32_t)(gpt_get_timestamp_us() / 1000ULL) : 0U,
             true);
+        if (App_NavigationPlan_QueryFusedCost(pose.x, pose.y) < NAV_COST_INSCRIBED) {
+            NavLocalAvoid_RecordSafePose(&local_avoid, pose);
+        }
         last_drive = 0;
         g_navigation_state = NAV_RUNNING;
         g_navigation_error = NAV_OK;
@@ -289,8 +295,8 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out)
 {
     g_navigation_avoid_mode = (uint8_t)avoid_out->mode;
     if (avoid_out->action == NAV_AVOID_ACTION_DRIVE) {
-        tracker.last_v = avoid_out->v;
-        tracker.last_w = avoid_out->w;
+        tracker.last_v = (avoid_out->v > 0.0f) ? avoid_out->v : 0.0f;
+        tracker.last_w = (avoid_out->v >= 0.0f) ? avoid_out->w : 0.0f;
         tracker.rotating_to_path = false;
         g_navigation_profile_v = (target < (unsigned)g_nav_profile.count)
                                      ? g_nav_profile.v_limit[target]
@@ -303,7 +309,7 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out)
         return;
     }
     if (avoid_out->action == NAV_AVOID_ACTION_BRAKE) {
-        tracker.last_v = avoid_out->v;
+        tracker.last_v = (avoid_out->v > 0.0f) ? avoid_out->v : 0.0f;
         tracker.last_w = avoid_out->w;
         tracker.rotating_to_path = false;
         g_navigation_cmd_v = avoid_out->v;
@@ -327,10 +333,10 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out)
         NavTracker_Reset(&tracker);
         NavLocalAvoid_NotifyReplan(&local_avoid, res == NAV_PLAN_OK);
         g_navigation_replans++;
+        g_navigation_avoid_mode = (uint8_t)local_avoid.mode;
         if (res == NAV_PLAN_OK) {
             g_nav_path = replan_path;
             target = 0U;
-            g_navigation_avoid_mode = (uint8_t)local_avoid.mode;
             replay_path = true;
             status();
         } else {

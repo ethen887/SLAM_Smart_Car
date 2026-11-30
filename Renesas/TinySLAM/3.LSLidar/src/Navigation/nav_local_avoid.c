@@ -1,10 +1,11 @@
 /**
  * @file nav_local_avoid.c
- * @brief 轻量级局部绕行轨迹采样 + DWB 多 Critic 打分 + 让行重规划状态机实现。
+ * @brief 轻量级局部绕行轨迹采样 + 碰障沿历史安全路径倒车 + 停稳重扫重规划实现。
  */
 #include "nav_local_avoid.h"
 #include <math.h>
 #include <stddef.h>
+#include <string.h>
 
 void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg)
 {
@@ -28,19 +29,45 @@ void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg)
     cfg->detour_stuck_timeout_s = 3.00f;
     cfg->replan_cooldown_s = 2.00f;
     cfg->max_replan_attempts = 3U;
+    cfg->trail_spacing_m = 0.06f;
+    cfg->backup_speed_mps = 0.18f;
+    cfg->backup_min_dist_m = 0.32f;
+    cfg->backup_max_dist_m = 0.55f;
+    cfg->backup_max_time_s = 2.80f;
+    cfg->scan_settle_s = 0.45f;
+    cfg->stall_timeout_s = 0.65f;
+    cfg->progress_reset_m = 0.60f;
 }
 
 void NavLocalAvoid_Reset(NavLocalAvoid *avoid)
 {
     if (!avoid) return;
+    memset(avoid, 0, sizeof(*avoid));
     avoid->mode = NAV_AVOID_PASS_THROUGH;
-    avoid->side_bias = 0;
-    avoid->clear_timer_s = 0.0f;
-    avoid->wait_timer_s = 0.0f;
-    avoid->stuck_timer_s = 0.0f;
-    avoid->replan_cooldown_timer_s = 0.0f;
-    avoid->best_progress_s = 0.0f;
-    avoid->replan_attempts = 0U;
+}
+
+static void push_trail_point(NavLocalAvoid *avoid, float x, float y, float min_spacing)
+{
+    if (!avoid || !isfinite(x) || !isfinite(y)) return;
+    if (avoid->trail_count > 0U) {
+        const NavAvoidPoint *tail = &avoid->trail[avoid->trail_count - 1U];
+        if (hypotf(x - tail->x, y - tail->y) < min_spacing) {
+            return;
+        }
+    }
+    if (avoid->trail_count >= NAV_AVOID_TRAIL_MAX) {
+        memmove(&avoid->trail[0], &avoid->trail[1],
+                (size_t)(NAV_AVOID_TRAIL_MAX - 1) * sizeof(NavAvoidPoint));
+        avoid->trail_count = NAV_AVOID_TRAIL_MAX - 1U;
+    }
+    avoid->trail[avoid->trail_count].x = x;
+    avoid->trail[avoid->trail_count].y = y;
+    avoid->trail_count++;
+}
+
+void NavLocalAvoid_RecordSafePose(NavLocalAvoid *avoid, Pose pose)
+{
+    push_trail_point(avoid, pose.x, pose.y, 0.06f);
 }
 
 static float clampf(float val, float lo, float hi)
@@ -58,6 +85,27 @@ static float wrap_angle(float angle)
 static uint8_t query_cost(NavAvoidCostFn fn, void *ctx, float x, float y)
 {
     return fn ? fn(x, y, ctx) : NAV_COST_FREE;
+}
+
+/** @brief 切换到沿历史安全路径倒车退出状态。 */
+static void enter_backup(NavLocalAvoid *avoid, Pose pose)
+{
+    avoid->mode = NAV_AVOID_BACKUP;
+    avoid->side_bias = 0;
+    avoid->clear_timer_s = 0.0f;
+    avoid->wait_timer_s = 0.0f;
+    avoid->stuck_timer_s = 0.0f;
+    avoid->backup_origin_x = pose.x;
+    avoid->backup_origin_y = pose.y;
+    avoid->backup_traveled_m = 0.0f;
+    avoid->backup_timer_s = 0.0f;
+    avoid->scan_timer_s = 0.0f;
+    avoid->stall_ref_x = pose.x;
+    avoid->stall_ref_y = pose.y;
+    avoid->stall_timer_s = 0.0f;
+    avoid->stall_ref_valid = true;
+    avoid->rev_last_v = 0.0f;
+    avoid->rev_last_w = 0.0f;
 }
 
 /** @brief 沿全局路径在局部 window 内推进最近路点游标，并输出距路径的最近距离。 */
@@ -198,8 +246,6 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                               const NavLocalAvoidConfig *cfg,
                               float *out_v, float *out_w)
 {
-    if (query_cost(fused_fn, fused_ctx, pose.x, pose.y) >= NAV_COST_INSCRIBED) return false;
-
     static const float w_samples[11] = {
         0.0f, 0.35f, -0.35f, 0.70f, -0.70f,
         1.05f, -1.05f, 1.45f, -1.45f, 1.85f, -1.85f
@@ -295,6 +341,155 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
     return true;
 }
 
+/** @brief 检查车体正后方 22~30 cm 倒车包络，避免倒车撞墙，同时不被前方障碍误触发。 */
+static bool rear_backup_safe(Pose pose, float v_rev, float w_rev,
+                             NavAvoidCostFn fused_fn, void *fused_ctx)
+{
+    if (!fused_fn || v_rev >= -0.02f) return true;
+    static const float rear_dists[2] = {0.22f, 0.30f};
+    const float speed = -v_rev;
+
+    for (int i = 0; i < 2; ++i) {
+        const float dt_sim = rear_dists[i] / fmaxf(speed, 0.10f);
+        const float mid_th = pose.theta + 0.5f * w_rev * dt_sim;
+        const float px = pose.x - rear_dists[i] * cosf(mid_th);
+        const float py = pose.y - rear_dists[i] * sinf(mid_th);
+        const uint8_t c = query_cost(fused_fn, fused_ctx, px, py);
+        if (c >= NAV_COST_INSCRIBED && c != NAV_COST_UNKNOWN) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** @brief 沿历史安全路径逆序选取倒车引导目标并生成受限倒车指令。 */
+static void step_backup(NavLocalAvoid *avoid, Pose pose, float last_v, float dt,
+                        uint8_t pose_cost, NavAvoidCostFn fused_fn, void *fused_ctx,
+                        const NavLocalAvoidConfig *cfg, NavAvoidOutput *out)
+{
+    /* 若刚从前行撞停，先快速把正向余速刹到零再切倒车挡。 */
+    if (last_v > 0.04f) {
+        const float v_stop = fmaxf(0.0f, last_v - cfg->aeb_decel_mps2 * dt);
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        out->mode = NAV_AVOID_BACKUP;
+        out->v = v_stop;
+        out->w = 0.0f;
+        return;
+    }
+
+    avoid->backup_traveled_m = hypotf(pose.x - avoid->backup_origin_x, pose.y - avoid->backup_origin_y);
+    avoid->backup_timer_s += dt;
+
+    /* 倒车物理堵转检测（防止车尾也顶到墙后空转轮子）。 */
+    if (fabsf(avoid->rev_last_v) >= 0.08f) {
+        if (!avoid->stall_ref_valid) {
+            avoid->stall_ref_x = pose.x;
+            avoid->stall_ref_y = pose.y;
+            avoid->stall_ref_valid = true;
+            avoid->stall_timer_s = 0.0f;
+        } else if (hypotf(pose.x - avoid->stall_ref_x, pose.y - avoid->stall_ref_y) >= 0.025f) {
+            avoid->stall_ref_x = pose.x;
+            avoid->stall_ref_y = pose.y;
+            avoid->stall_timer_s = 0.0f;
+        } else {
+            avoid->stall_timer_s += dt;
+        }
+    } else {
+        avoid->stall_ref_valid = false;
+        avoid->stall_timer_s = 0.0f;
+    }
+
+    const bool escaped_enough = (avoid->backup_traveled_m >= cfg->backup_min_dist_m) && (pose_cost < 180U);
+    const bool hit_stroke_limit = (avoid->backup_traveled_m >= cfg->backup_max_dist_m);
+    const bool timed_out = (avoid->backup_timer_s >= cfg->backup_max_time_s);
+    const bool rear_stalled = (avoid->backup_timer_s >= 0.40f) && (avoid->stall_timer_s >= 0.60f);
+
+    if (escaped_enough || hit_stroke_limit || timed_out || rear_stalled) {
+        avoid->mode = NAV_AVOID_SCAN;
+        avoid->scan_timer_s = 0.0f;
+        avoid->rev_last_v = 0.0f;
+        avoid->rev_last_w = 0.0f;
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        out->mode = NAV_AVOID_SCAN;
+        out->v = 0.0f;
+        out->w = 0.0f;
+        return;
+    }
+
+    /* 从尾部弹出已到达或已被新障碍占用的历史点，沿安全轨迹回退。 */
+    while (avoid->trail_count > 1U) {
+        const NavAvoidPoint *tail = &avoid->trail[avoid->trail_count - 1U];
+        const float dist = hypotf(tail->x - pose.x, tail->y - pose.y);
+        const bool tail_blocked = query_cost(fused_fn, fused_ctx, tail->x, tail->y) >= NAV_COST_INSCRIBED;
+        if (dist < 0.10f || (tail_blocked && avoid->trail_count > 2U)) {
+            avoid->trail_count--;
+        } else {
+            break;
+        }
+    }
+
+    float bx = pose.x - 0.35f * cosf(pose.theta);
+    float by = pose.y - 0.35f * sinf(pose.theta);
+    if (avoid->trail_count > 0U) {
+        bx = avoid->trail[0].x;
+        by = avoid->trail[0].y;
+        for (int i = (int)avoid->trail_count - 1; i >= 0; --i) {
+            const float px = avoid->trail[i].x;
+            const float py = avoid->trail[i].y;
+            if (hypotf(px - pose.x, py - pose.y) >= 0.16f) {
+                bx = px;
+                by = py;
+                break;
+            }
+        }
+    }
+
+    const float c = cosf(pose.theta);
+    const float s = sinf(pose.theta);
+    const float dx = bx - pose.x;
+    const float dy = by - pose.y;
+    const float xr = c * dx + s * dy;
+    const float yr = -s * dx + c * dy;
+    /* 令车尾 (-X) 对准 (bx, by)：点在左后方(yr>0, xr<0) 时需要车头右转 (w<0)。 */
+    const float alpha_rear = atan2f(-yr, -xr);
+    const float w_target = clampf(1.6f * alpha_rear, -1.20f, 1.20f);
+    const float v_mag = cfg->backup_speed_mps * fmaxf(0.45f, cosf(clampf(alpha_rear, -1.2f, 1.2f)));
+    const float v_target = -v_mag;
+
+    const float dv = cfg->max_accel_mps2 * dt;
+    const float dw = cfg->max_angular_accel_rps2 * dt;
+    float v_out = clampf(v_target, avoid->rev_last_v - dv, avoid->rev_last_v + cfg->max_decel_mps2 * dt);
+    v_out = clampf(v_out, -cfg->backup_speed_mps, 0.0f);
+    float w_out = clampf(w_target, avoid->rev_last_w - dw, avoid->rev_last_w + dw);
+
+    const float half_track = 0.5f * cfg->wheel_track_m;
+    const float wheel_req = fabsf(v_out) + half_track * fabsf(w_out);
+    if (wheel_req > cfg->max_wheel_linear_mps && wheel_req > 1e-5f) {
+        const float scale = cfg->max_wheel_linear_mps / wheel_req;
+        v_out *= scale;
+        w_out *= scale;
+    }
+
+    if (!rear_backup_safe(pose, v_out, w_out, fused_fn, fused_ctx)) {
+        avoid->mode = NAV_AVOID_SCAN;
+        avoid->scan_timer_s = 0.0f;
+        avoid->rev_last_v = 0.0f;
+        avoid->rev_last_w = 0.0f;
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        out->mode = NAV_AVOID_SCAN;
+        out->v = 0.0f;
+        out->w = 0.0f;
+        return;
+    }
+
+    avoid->rev_last_v = v_out;
+    avoid->rev_last_w = w_out;
+    out->action = NAV_AVOID_ACTION_DRIVE;
+    out->mode = NAV_AVOID_BACKUP;
+    out->v = v_out;
+    out->w = w_out;
+}
+
 void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
                         const NavVelocityProfile *profile, Pose pose,
                         float last_v, float last_w, float dt,
@@ -325,6 +520,9 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     if (!isfinite(dt) || dt <= 0.0f) dt = 0.02f;
     dt = clampf(dt, 0.005f, 0.10f);
 
+    avoid->last_pose = pose;
+    avoid->has_last_pose = true;
+
     if (avoid->replan_cooldown_timer_s > 0.0f) {
         avoid->replan_cooldown_timer_s = fmaxf(0.0f, avoid->replan_cooldown_timer_s - dt);
     }
@@ -332,6 +530,66 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     float dist_to_path = 0.0f;
     const unsigned nearest = advance_nearest(path, profile, pose, *io_target, &dist_to_path);
     *io_target = nearest;
+    avoid->current_s_m = profile->s_m[nearest];
+
+    const uint8_t pose_cost = query_cost(fused_cost_fn, fused_ctx, pose.x, pose.y);
+    const bool inside_obstacle = (pose_cost >= NAV_COST_INSCRIBED) && (pose_cost != NAV_COST_UNKNOWN);
+    const bool has_safe_trail = (avoid->trail_count >= 2U);
+
+    /* 在正常前进或绕行态持续采集近期安全足迹，并监控物理堵转卡死。 */
+    if (avoid->mode == NAV_AVOID_PASS_THROUGH || avoid->mode == NAV_AVOID_DETOUR) {
+        if (pose_cost < NAV_COST_INSCRIBED) {
+            push_trail_point(avoid, pose.x, pose.y, local_cfg.trail_spacing_m);
+        }
+        if (avoid->replan_attempts > 0U &&
+            avoid->current_s_m > avoid->last_replan_progress_s + local_cfg.progress_reset_m) {
+            avoid->replan_attempts = 0U;
+        }
+        if (last_v >= 0.08f) {
+            if (!avoid->stall_ref_valid) {
+                avoid->stall_ref_x = pose.x;
+                avoid->stall_ref_y = pose.y;
+                avoid->stall_ref_valid = true;
+                avoid->stall_timer_s = 0.0f;
+            } else if (hypotf(pose.x - avoid->stall_ref_x, pose.y - avoid->stall_ref_y) >= 0.03f) {
+                avoid->stall_ref_x = pose.x;
+                avoid->stall_ref_y = pose.y;
+                avoid->stall_timer_s = 0.0f;
+            } else {
+                avoid->stall_timer_s += dt;
+            }
+        } else {
+            avoid->stall_ref_valid = false;
+            avoid->stall_timer_s = 0.0f;
+        }
+
+        if ((inside_obstacle && avoid->trail_count >= 2U) ||
+            avoid->stall_timer_s >= local_cfg.stall_timeout_s) {
+            enter_backup(avoid, pose);
+        }
+    }
+
+    if (avoid->mode == NAV_AVOID_BACKUP) {
+        step_backup(avoid, pose, last_v, dt, pose_cost, fused_cost_fn, fused_ctx, &local_cfg, out);
+        return;
+    }
+
+    if (avoid->mode == NAV_AVOID_SCAN) {
+        avoid->scan_timer_s += dt;
+        out->mode = NAV_AVOID_SCAN;
+        out->v = 0.0f;
+        out->w = 0.0f;
+        if (avoid->scan_timer_s >= local_cfg.scan_settle_s) {
+            if (avoid->replan_attempts >= local_cfg.max_replan_attempts) {
+                out->action = NAV_AVOID_ACTION_BLOCKED;
+                return;
+            }
+            out->action = NAV_AVOID_ACTION_REPLAN;
+            return;
+        }
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        return;
+    }
 
     const bool dyn_blocked = corridor_has_dynamic_obstacle(
         path, profile, nearest, local_cfg.corridor_lookahead_m, dyn_cost_fn, dyn_ctx);
@@ -382,6 +640,11 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         }
 
         if (avoid->stuck_timer_s >= local_cfg.detour_stuck_timeout_s) {
+            if (has_safe_trail) {
+                enter_backup(avoid, pose);
+                step_backup(avoid, pose, last_v, dt, pose_cost, fused_cost_fn, fused_ctx, &local_cfg, out);
+                return;
+            }
             avoid->mode = NAV_AVOID_WAIT;
             avoid->wait_timer_s = local_cfg.wait_before_replan_s;
             avoid->clear_timer_s = 0.0f;
@@ -401,7 +664,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         }
     }
 
-    /* NAV_AVOID_WAIT：先按急刹减速度停稳让行；若道路恢复/绕行重现可行弧则自动恢复，否则请求重规划。 */
+    /* NAV_AVOID_WAIT：先急刹让行；若让开则恢复直通/绕行，否则退一步重扫重规划。 */
     const float v_brake = fmaxf(0.0f, last_v - local_cfg.aeb_decel_mps2 * dt);
     const float dw_brake = 2.5f * local_cfg.max_angular_accel_rps2 * dt;
     const float w_brake = clampf(0.0f, last_w - dw_brake, last_w + dw_brake);
@@ -448,6 +711,14 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             out->w = 0.0f;
             return;
         }
+        /* 若已走过一段安全路径但当前卡在障碍近邻，先沿安全路径倒车退出再重扫重规划。 */
+        if (has_safe_trail &&
+            (pose_cost >= 180U || tracker_blocked ||
+             avoid->stuck_timer_s >= local_cfg.detour_stuck_timeout_s)) {
+            enter_backup(avoid, pose);
+            step_backup(avoid, pose, 0.0f, dt, pose_cost, fused_cost_fn, fused_ctx, &local_cfg, out);
+            return;
+        }
         if (avoid->replan_cooldown_timer_s <= 0.0f) {
             out->action = NAV_AVOID_ACTION_REPLAN;
             out->mode = NAV_AVOID_WAIT;
@@ -466,13 +737,27 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
 void NavLocalAvoid_NotifyReplan(NavLocalAvoid *avoid, bool succeeded)
 {
     if (!avoid) return;
-    avoid->replan_attempts++;
-    avoid->replan_cooldown_timer_s = 2.00f;
     avoid->wait_timer_s = 0.0f;
     avoid->stuck_timer_s = 0.0f;
     avoid->clear_timer_s = 0.0f;
+    avoid->scan_timer_s = 0.0f;
+    avoid->stall_timer_s = 0.0f;
+    avoid->stall_ref_valid = false;
     avoid->side_bias = 0;
+
     if (succeeded) {
+        avoid->replan_attempts++;
+        avoid->replan_cooldown_timer_s = 2.00f;
+        avoid->last_replan_progress_s = avoid->current_s_m;
         avoid->mode = NAV_AVOID_PASS_THROUGH;
+    } else {
+        avoid->replan_attempts++;
+        if (avoid->trail_count >= 2U && avoid->has_last_pose) {
+            avoid->replan_cooldown_timer_s = 0.50f;
+            enter_backup(avoid, avoid->last_pose);
+        } else {
+            avoid->replan_cooldown_timer_s = 2.00f;
+            avoid->mode = NAV_AVOID_WAIT;
+        }
     }
 }

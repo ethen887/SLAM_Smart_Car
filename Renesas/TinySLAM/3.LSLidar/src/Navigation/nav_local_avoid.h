@@ -1,6 +1,6 @@
 /**
  * @file nav_local_avoid.h
- * @brief 轻量级 DWB 多 Critic 轨迹打分绕障 + 急刹等待让行 + 触发重规划状态机（纯 C99）。
+ * @brief 轻量级 DWB 多 Critic 轨迹打分绕障 + 碰障回溯倒车重扫重规划状态机（纯 C99）。
  */
 #ifndef NAV_LOCAL_AVOID_H
 #define NAV_LOCAL_AVOID_H
@@ -10,6 +10,15 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/** @brief 近期安全足迹面包屑容量（48 点 × 0.06 m ≈ 最近 2.8 m 无碰撞历史路径）。 */
+#define NAV_AVOID_TRAIL_MAX 48
+
+/** @brief 二维轨迹记忆点（米制地图坐标）。 */
+typedef struct {
+    float x;
+    float y;
+} NavAvoidPoint;
+
 /** @brief 查询世界坐标 (x, y) 处代价值的回调函数原型，与底层存储解耦。 */
 typedef uint8_t (*NavAvoidCostFn)(float x, float y, void *ctx);
 
@@ -17,16 +26,18 @@ typedef uint8_t (*NavAvoidCostFn)(float x, float y, void *ctx);
 typedef enum {
     NAV_AVOID_PASS_THROUGH = 0, /**< 走廊畅通，交由高速纯跟踪器直通运行。 */
     NAV_AVOID_DETOUR = 1,       /**< 走廊出现动态/新增障碍，局部轨迹采样绕行。 */
-    NAV_AVOID_WAIT = 2          /**< 近距受阻急刹等待让行，超时触发全局重规划。 */
+    NAV_AVOID_WAIT = 2,         /**< 近距受阻急刹等待让行。 */
+    NAV_AVOID_BACKUP = 3,       /**< 触障/卡死，沿近期安全路径倒车退出障碍区。 */
+    NAV_AVOID_SCAN = 4          /**< 倒车到位后停稳重扫雷达，再触发融合重规划。 */
 } NavAvoidMode;
 
 /** @brief 单周期避障决策动作指令。 */
 typedef enum {
     NAV_AVOID_ACTION_PASS_THROUGH = 0, /**< 保持走原 RPP 路径跟踪。 */
-    NAV_AVOID_ACTION_DRIVE = 1,        /**< 使用输出的局部绕行速度 (v, w)。 */
-    NAV_AVOID_ACTION_BRAKE = 2,        /**< 平顺 AEB 减速/原地停稳等待。 */
-    NAV_AVOID_ACTION_REPLAN = 3,       /**< 让行超时，请求融合局部障碍的重规划。 */
-    NAV_AVOID_ACTION_BLOCKED = 4       /**< 多次重规划仍无可行通道，报错停车。 */
+    NAV_AVOID_ACTION_DRIVE = 1,        /**< 使用输出速度 (v, w)（含正向绕行与负向倒车）。 */
+    NAV_AVOID_ACTION_BRAKE = 2,        /**< 平顺 AEB 减速/停稳重扫等待。 */
+    NAV_AVOID_ACTION_REPLAN = 3,       /**< 请求融合局部障碍的全局重规划。 */
+    NAV_AVOID_ACTION_BLOCKED = 4       /**< 多次倒车重扫与重规划均无可行通道，报错停车。 */
 } NavAvoidAction;
 
 /** @brief 动态避障控制器参数。 */
@@ -46,10 +57,18 @@ typedef struct {
     float return_dist_m;          /**< 归队允许的最大路径偏离距离（m）。 */
     float return_yaw_rad;         /**< 归队允许的最大路径航向偏差（rad）。 */
     float clear_confirm_s;        /**< 持续畅通多少秒后切换回高速跟踪（s）。 */
-    float wait_before_replan_s;   /**< 停稳等待多少秒后触发融合重规划（s）。 */
-    float detour_stuck_timeout_s; /**< 绕行无进展超时转等待/重规划时间（s）。 */
+    float wait_before_replan_s;   /**< 停稳等待多少秒后转入重规划/倒车脱困（s）。 */
+    float detour_stuck_timeout_s; /**< 绕行无进展超时阈值（s）。 */
     float replan_cooldown_s;      /**< 两次自动重规划之间的最小冷却间隔（s）。 */
     uint8_t max_replan_attempts;  /**< 连续自动重规划最大次数上限。 */
+    float trail_spacing_m;        /**< 记录安全轨迹点的空间间隔（m）。 */
+    float backup_speed_mps;       /**< 脱困倒车线速度幅值（m/s）。 */
+    float backup_min_dist_m;      /**< 单次倒车至少退出的安全距离（m）。 */
+    float backup_max_dist_m;      /**< 单次倒车最大回退距离上限（m）。 */
+    float backup_max_time_s;      /**< 单次倒车最长持续时间上限（s）。 */
+    float scan_settle_s;          /**< 倒车停稳后静置重扫雷达的时间（s）。 */
+    float stall_timeout_s;        /**< 有速度指令但车体几乎不动时判定物理卡死的超时（s）。 */
+    float progress_reset_m;       /**< 正常前行超过该距离后清零连续重规划计数（m）。 */
 } NavLocalAvoidConfig;
 
 /** @brief 动态避障器运行时状态。 */
@@ -62,6 +81,23 @@ typedef struct {
     float replan_cooldown_timer_s;
     float best_progress_s;
     uint8_t replan_attempts;
+    NavAvoidPoint trail[NAV_AVOID_TRAIL_MAX];
+    uint16_t trail_count;
+    float backup_origin_x;
+    float backup_origin_y;
+    float backup_traveled_m;
+    float backup_timer_s;
+    float scan_timer_s;
+    float stall_ref_x;
+    float stall_ref_y;
+    float stall_timer_s;
+    bool stall_ref_valid;
+    float rev_last_v;
+    float rev_last_w;
+    float current_s_m;
+    float last_replan_progress_s;
+    Pose last_pose;
+    bool has_last_pose;
 } NavLocalAvoid;
 
 /** @brief 单周期局部避障输出结果。 */
@@ -73,25 +109,32 @@ typedef struct {
 } NavAvoidOutput;
 
 /**
- * @brief 填充面向赛道临时锥桶/箱子及移动障碍的默认避障参数。
+ * @brief 填充面向赛道锥桶、静止/移动障碍及碰障自动倒车脱困的默认避障参数。
  * @param[out] cfg 待填充配置指针。
  */
 void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg);
 
 /**
- * @brief 重置避障状态机与方向滞回记忆。
+ * @brief 重置避障状态机、历史安全轨迹与方向滞回记忆。
  * @param[out] avoid 状态机实例。
  */
 void NavLocalAvoid_Reset(NavLocalAvoid *avoid);
 
 /**
- * @brief 执行一个控制周期的走廊探测、局部候选圆弧打分与让行/重规划状态推进。
+ * @brief 在安全位置记录一个历史轨迹面包屑，供后续碰障沿原路回退。
+ * @param[in,out] avoid 状态机实例。
+ * @param[in] pose 当前已确认无碰撞的地图位姿。
+ */
+void NavLocalAvoid_RecordSafePose(NavLocalAvoid *avoid, Pose pose);
+
+/**
+ * @brief 执行一个控制周期的走廊探测、局部绕行打分及碰障倒车-重扫-重规划状态推进。
  * @param[in,out] avoid 状态机实例。
  * @param[in] path 当前全局路径。
  * @param[in] profile 对应的速度曲线。
  * @param[in] pose 当前车体地图位姿。
- * @param[in] last_v 上一周期实际下发线速度（m/s）。
- * @param[in] last_w 上一周期实际下发角速度（rad/s）。
+ * @param[in] last_v 上一周期正向前行线速度（m/s）。
+ * @param[in] last_w 上一周期正向前行角速度（rad/s）。
  * @param[in] dt 控制周期（s）。
  * @param[in] tracker_blocked 本周期纯跟踪圆弧检查是否已经触障。
  * @param[in,out] io_target 路径点游标（在绕行推进期间保持单调前移）。
@@ -111,9 +154,9 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
                         const NavLocalAvoidConfig *cfg, NavAvoidOutput *out);
 
 /**
- * @brief 在应用层完成一次局部融合全局重规划后通知避障状态机复位计时器。
+ * @brief 在应用层完成一次局部融合全局重规划后通知避障状态机。
  * @param[in,out] avoid 状态机实例。
- * @param[in] succeeded 重规划是否成功生成新路径。
+ * @param[in] succeeded 重规划是否成功生成新路径；失败且未超重试次数时自动再次倒车退让。
  */
 void NavLocalAvoid_NotifyReplan(NavLocalAvoid *avoid, bool succeeded);
 

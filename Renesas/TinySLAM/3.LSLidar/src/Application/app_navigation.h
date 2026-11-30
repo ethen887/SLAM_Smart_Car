@@ -32,7 +32,7 @@ extern volatile uint32_t g_navigation_plan_us; /**< 最近一次完整规划耗�
 extern volatile float g_navigation_cmd_v; /**< 最近一次下发给底盘的线速度指令（m/s）。 */
 extern volatile float g_navigation_cmd_w; /**< 最近一次下发给底盘的角速度指令（rad/s）。 */
 extern volatile float g_navigation_profile_v; /**< 当前路点速度曲线参考值（m/s）。 */
-extern volatile uint8_t g_navigation_avoid_mode; /**< 当前动态避障状态（0=直通,1=绕行,2=等待）。 */
+extern volatile uint8_t g_navigation_avoid_mode; /**< 当前动态避障状态（0=直通,1=绕行,2=等待,3=倒车脱困,4=停稳重扫）。 */
 extern volatile uint32_t g_navigation_replans; /**< 本次导航累计触发的融合重规划次数。 */
 
 /** @brief 初始化导航任务及板间串口发送回调。 */
