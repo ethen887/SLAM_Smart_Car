@@ -607,6 +607,19 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         avoid->best_progress_s = profile->s_m[nearest];
     }
 
+    const float v_brake = fmaxf(0.0f, last_v - local_cfg.aeb_decel_mps2 * dt);
+    const float dw_brake = 2.5f * local_cfg.max_angular_accel_rps2 * dt;
+    const float w_brake = clampf(0.0f, last_w - dw_brake, last_w + dw_brake);
+
+    /* 高速巡航遇障时先减到绕行速度，再跟随低速候选轨迹。 */
+    if (last_v > local_cfg.avoid_max_linear_mps) {
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        out->mode = avoid->mode;
+        out->v = v_brake;
+        out->w = w_brake;
+        return;
+    }
+
     float rx = pose.x, ry = pose.y;
     find_rejoin_point(path, profile, nearest, local_cfg.rejoin_lookahead_m,
                       local_cfg.max_rejoin_search_m, fused_cost_fn, fused_ctx, &rx, &ry);
@@ -665,10 +678,6 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     }
 
     /* NAV_AVOID_WAIT：先急刹让行；若让开则恢复直通/绕行，否则退一步重扫重规划。 */
-    const float v_brake = fmaxf(0.0f, last_v - local_cfg.aeb_decel_mps2 * dt);
-    const float dw_brake = 2.5f * local_cfg.max_angular_accel_rps2 * dt;
-    const float w_brake = clampf(0.0f, last_w - dw_brake, last_w + dw_brake);
-
     if (!dyn_blocked && !tracker_blocked &&
         short_arc_safe(pose, local_cfg.avoid_min_linear_mps, 0.0f,
                        local_cfg.max_decel_mps2, fused_cost_fn, fused_ctx)) {

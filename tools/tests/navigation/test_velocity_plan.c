@@ -97,7 +97,7 @@ static void test_path_smoother_respects_costmap(void)
 
 static void test_velocity_profile_constraints(void)
 {
-    // 1. 直线加减速验证：起步低速 -> 达极速 0.48 m/s -> 终点停稳 0.0 m/s
+    // 1. 直线加减速验证：起步低速 -> 达底盘上限 -> 终点停稳。
     NavPath straight = make_straight_path(3.2f, 80);
     NavVelocityProfile prof;
     NavVelocityProfileConfig vcfg;
@@ -115,7 +115,7 @@ static void test_velocity_profile_constraints(void)
         assert(v1 * v1 - v0 * v0 <= 2.0f * vcfg.max_accel_mps2 * ds + 1e-3f);
         assert(v0 * v0 - v1 * v1 <= 2.0f * vcfg.max_decel_mps2 * ds + 1e-3f);
     }
-    assert(peak > 0.46f && peak <= 0.4801f);
+    assert(peak > 1.04f && peak <= 1.05f);
 
     // 2. 90 度急弯 + 贴障降速验证
     NavPath corner = make_l_turn_path();
@@ -157,7 +157,7 @@ static void test_tracker_50hz_and_obstacle_stop(void)
         NavTrackOutput out;
         NavTracker_Step(&tracker, &path, &prof, robot, 0.02f, &target,
                         check_test_obstacle, &obs, &tcfg, &out);
-        assert(fabsf(out.v) <= 0.55f && fabsf(out.w) <= 2.40f);
+        assert(fabsf(out.v) <= 1.05f && fabsf(out.w) <= 2.00f);
         assert(fabsf(out.v) + 0.5f * tcfg.wheel_track_m * fabsf(out.w) <= tcfg.max_wheel_linear_mps + 1e-3f);
         if (out.v > max_v) max_v = out.v;
         if (out.status == NAV_TRACK_GOAL_REACHED) {
@@ -177,10 +177,10 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     NavPath straight = make_straight_path(3.0f, 75);
     assert(NavVelocityProfile_Build(&straight, NULL, &vcfg, &prof));
     NavTracker_Reset(&tracker);
-    tracker.last_v = 0.45f;
-    robot = (Pose){0.5f, 0.0f, 0.0f};
-    target = 12U;
-    obs = (TestObstacle){.has_blocker = true, .bx = 0.72f, .by = 0.0f, .radius = 0.10f};
+    tracker.last_v = 0.95f;
+    robot = (Pose){0.90f, 0.0f, 0.0f};
+    target = 22U;
+    obs = (TestObstacle){.has_blocker = true, .bx = 1.65f, .by = 0.0f, .radius = 0.10f};
     NavTrackOutput stop_out;
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);

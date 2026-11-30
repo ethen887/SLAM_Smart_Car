@@ -14,11 +14,11 @@ void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
     cfg->lookahead_time_s = 0.55f;
     cfg->min_lookahead_m = 0.14f;
     cfg->max_lookahead_m = 0.36f;
-    cfg->max_linear_vel_mps = 0.48f;
+    cfg->max_linear_vel_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
     cfg->min_approach_vel_mps = 0.06f;
     cfg->max_angular_vel_rps = 2.00f;
     cfg->wheel_track_m = 0.15f;
-    cfg->max_wheel_linear_mps = 0.65f;
+    cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
     cfg->max_accel_mps2 = 0.65f;
     cfg->max_decel_mps2 = 0.55f;
     cfg->max_angular_accel_rps2 = 4.0f;
@@ -29,7 +29,7 @@ void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
     cfg->goal_tolerance_m = 0.035f;
     cfg->goal_yaw_tolerance_rad = 0.12f;
     cfg->safety_margin_m = 0.12f;
-    cfg->max_collision_check_m = 0.45f;
+    cfg->max_collision_check_m = 1.20f;
 }
 
 void NavTracker_Reset(NavTracker *tracker)
@@ -141,21 +141,22 @@ static NavTrackStatus check_arc_clearance(Pose pose, float v, float w,
                                           float max_decel, float max_check,
                                           NavTrackSegmentCheck check_segment, void *ctx)
 {
-    (void)safety_margin;
     if (!check_segment || v <= 0.01f) return NAV_TRACK_DRIVE;
     const float t_horizon = fminf(v / max_decel + 0.15f, 0.60f);
-    float d_total = v * t_horizon;
+    /* 高速时检查完整制动距离，低速时保留现有前瞻。 */
+    const float stop_dist = v * v / (2.0f * max_decel) + fminf(0.15f * v, safety_margin);
+    float d_total = fmaxf(v * t_horizon, stop_dist);
     if (d_total > max_check) d_total = max_check;
     if (d_total > dist_limit) d_total = dist_limit;
     if (d_total <= 0.02f) return NAV_TRACK_DRIVE;
 
-    enum { ARC_STEPS = 4 };
+    const int arc_steps = (int)fmaxf(4.0f, ceilf(d_total / 0.10f));
     const float sim_t = d_total / v;
-    const float step_d = d_total / (float)ARC_STEPS;
-    const float step_dt = sim_t / (float)ARC_STEPS;
+    const float step_d = d_total / (float)arc_steps;
+    const float step_dt = sim_t / (float)arc_steps;
     float cx = pose.x, cy = pose.y, cth = pose.theta;
 
-    for (int s = 0; s < ARC_STEPS; ++s) {
+    for (int s = 0; s < arc_steps; ++s) {
         const float mid_th = cth + 0.5f * w * step_dt;
         const float nx = cx + step_d * cosf(mid_th);
         const float ny = cy + step_d * sinf(mid_th);

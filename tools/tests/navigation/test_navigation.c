@@ -76,7 +76,7 @@ int R_SCI_B_UART_Write(void *ctrl, const uint8_t *f, uint32_t n)
     assert(!tx_complete && n == 18 && checksum(f + 2, 12) == (uint16_t)(f[14] | f[15] << 8));
     mode_out = f[5];
     memcpy(&velocity, f + 6, 4); memcpy(&angular, f + 10, 4);
-    assert(fabsf(velocity) <= 0.55f && fabsf(angular) <= 2.40f);
+    assert(fabsf(velocity) <= 1.05f && fabsf(angular) <= 4.50f);
     if (mode_out == 1 && velocity > peak_velocity) peak_velocity = velocity;
     if (mode_out != 1) velocity = angular = 0;
     tx_complete = true;
@@ -198,6 +198,36 @@ static void test_blocked_start(bool persistent)
     }
 }
 
+static void test_normal_cruise(bool introduce_obstacle)
+{
+    robot = (Pose){.theta = 1.5707963f};
+    App_Navigation_Init();
+    preview(13, 0.0f, 4.0f);
+    peak_velocity = 0.0f;
+    App_Navigation_OnRemoteStart(32, 1200);
+    for (unsigned i = 0; i < 120 && g_navigation_state == NAV_RUNNING && peak_velocity < 1.04f; ++i) {
+        step();
+    }
+    assert(g_navigation_state == NAV_RUNNING && peak_velocity >= 1.04f);
+
+    if (introduce_obstacle) {
+        const Ray hit = {.distance = 0.85f, .hit = 1};
+        const uint32_t hit_ms = (uint32_t)(clock_us / 1000U);
+        App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+        App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+        for (unsigned i = 0; i < 25; ++i) {
+            const float previous = velocity;
+            step();
+            assert(g_navigation_state == NAV_RUNNING && velocity < previous);
+        }
+        assert(velocity < 0.48f);
+        return;
+    }
+
+    for (unsigned i = 0; i < 400 && g_navigation_state == NAV_RUNNING; ++i) step();
+    assert(g_navigation_state == NAV_DONE && mode_out == 2 && fabsf(robot.y - 4.0f) < 0.04f);
+}
+
 int main(void)
 {
     App_BuildMap_Init();
@@ -314,5 +344,7 @@ int main(void)
     test_dynamic_start();
     test_blocked_start(false);
     test_blocked_start(true);
+    test_normal_cruise(false);
+    test_normal_cruise(true);
     puts("NavFn goal, USB preview, remote motion and stop tests passed");
 }

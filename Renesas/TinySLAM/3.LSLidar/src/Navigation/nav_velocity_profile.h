@@ -6,6 +6,9 @@
 #define NAV_VELOCITY_PROFILE_H
 
 #include "nav_costmap.h"
+
+/* STM32 接收的线速度上限，也是轮半径为 0.03 m 时的单轮线速度上限（35 rad/s）。 */
+#define NAV_CHASSIS_MAX_LINEAR_MPS 1.05f
 #include "nav_path.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -35,7 +38,7 @@ typedef struct {
 } NavVelocityProfile;
 
 /**
- * @brief 填充第一阶段稳健竞速的默认速度规划参数（适配 STM32 现有 0.55 m/s 与 2.40 rad/s 上限）。
+ * @brief 填充与 STM32 底盘能力匹配的默认速度规划参数。
  * @param[out] cfg 待填充的配置指针。
  */
 void NavVelocityProfile_DefaultConfig(NavVelocityProfileConfig *cfg);

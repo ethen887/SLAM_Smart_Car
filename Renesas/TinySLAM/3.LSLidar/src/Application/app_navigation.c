@@ -94,10 +94,12 @@ static void sync_tracker_config(void)
         tracker_cfg.max_decel_mps2 = g_nav_vel_config.max_decel_mps2;
         tracker_cfg.max_lateral_accel_mps2 = g_nav_vel_config.max_lateral_accel_mps2;
 
-        local_avoid_cfg.avoid_max_linear_mps = fminf(0.34f, g_nav_vel_config.max_linear_vel_mps);
+        local_avoid_cfg.avoid_max_linear_mps = fminf(local_avoid_cfg.avoid_max_linear_mps,
+                                                     g_nav_vel_config.max_linear_vel_mps);
         local_avoid_cfg.max_angular_vel_rps = g_nav_vel_config.max_angular_vel_rps;
         local_avoid_cfg.wheel_track_m = g_nav_vel_config.wheel_track_m;
-        local_avoid_cfg.max_wheel_linear_mps = g_nav_vel_config.max_wheel_linear_mps;
+        local_avoid_cfg.max_wheel_linear_mps = fminf(local_avoid_cfg.max_wheel_linear_mps,
+                                                     g_nav_vel_config.max_wheel_linear_mps);
         local_avoid_cfg.max_accel_mps2 = g_nav_vel_config.max_accel_mps2;
         local_avoid_cfg.max_decel_mps2 = g_nav_vel_config.max_decel_mps2;
     }
