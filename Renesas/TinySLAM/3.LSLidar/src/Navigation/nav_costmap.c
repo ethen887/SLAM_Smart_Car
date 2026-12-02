@@ -129,6 +129,9 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
     }
 
     if (radius > 0) {
+        const float limit_cells = config->limit_inflation_to_radius
+                                      ? config->inflation_radius_m / grid.resolution
+                                      : (float)radius;
         float *dist = scratch->distance_squared;
         for (size_t i = 0; i < count; ++i) {
             bool seed = costs[i] == NAV_COST_LETHAL ||
@@ -147,7 +150,7 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
         }
         for (size_t i = 0; i < count; ++i) {
             float distance = sqrtf(dist[i]);
-            if (distance > radius) continue;
+            if (distance > limit_cells) continue;
             uint8_t cost = scratch->cost_lut[(size_t)(distance * LUT_PRECISION + 0.5f)];
             /* 未知格的值最大，允许覆盖时需单独处理。 */
             if (cost > costs[i] || (costs[i] == NAV_COST_UNKNOWN &&

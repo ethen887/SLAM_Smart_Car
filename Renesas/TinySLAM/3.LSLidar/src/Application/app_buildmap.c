@@ -19,7 +19,7 @@
 #define SLAM_BOARD_SDRAM_ADDR 0x68000000UL
 #define SLAM_BOARD_SDRAM_LIMIT (28UL * 1024UL * 1024UL)
 
-/** @brief 集中放置于片外 SDRAM（0x68000000）的大地图、规划与后台工作区（约 19 MB）。 */
+/** @brief 集中放置于片外 SDRAM（0x68000000）的大地图、规划与后台工作区。 */
 typedef struct {
     Cell front_cells[BUILD_MAP_CELLS]; /**< 首字段保持 0x68000000，兼容既有调试读取习惯。 */
     Cell back_cells[BUILD_MAP_CELLS];
@@ -51,7 +51,7 @@ typedef struct {
     SlamEngine engine;
 } SlamSdramPool;
 
-/** @brief 放置于片内高速 SRAM 的前端高频热缓冲区（约 1.07 MB），避免 CSM 匹配频繁读写未开 Cache 的片外 SDRAM。 */
+/** @brief 放置于片内高速 SRAM 的前端缓冲区，供 CSM 匹配使用。 */
 typedef struct {
     uint8_t front_marks[BUILD_MAP_CELLS];
     uint8_t front_lik_fine[BUILD_MAP_CELLS];
@@ -136,7 +136,7 @@ static inline unsigned encode_snapshot_val(uint8_t obstacle, bool observed)
     return observed ? 1U : 0U;
 }
 
-/* Authoritative binary snapshot (protocol v6: 300x300 covering 24 m x 24 m via 2x2 downsample).
+/* Authoritative binary snapshot (protocol v8: 175x175 covering 14 m x 14 m via 2x2 downsample).
  * 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
 void App_BuildMap_PublishSnapshot(void)
 {
@@ -144,7 +144,7 @@ void App_BuildMap_PublishSnapshot(void)
         SW = BUILD_MAP_SNAPSHOT_WIDTH,
         SH = BUILD_MAP_SNAPSHOT_HEIGHT,
         HEADER_SIZE = 19,
-        CELLS_SIZE = BUILD_MAP_SNAPSHOT_CELLS / 4,
+        CELLS_SIZE = (BUILD_MAP_SNAPSHOT_CELLS + 3) / 4,
         PAYLOAD_SIZE = HEADER_SIZE + CELLS_SIZE
     };
     static uint8_t packet[4 + PAYLOAD_SIZE + 2];
@@ -152,7 +152,7 @@ void App_BuildMap_PublishSnapshot(void)
     if (!map_ready || !g_build_map_cells || !UsbSerial_can_send(sizeof(packet))) return;
     uint64_t t0 = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
 
-    /* Pass 1: 单遍顺序读片外 SDRAM (600x600 -> 300x300 保障降采样，未观测格跳过 log_odds 读取)。 */
+    /* Pass 1: 顺序读片外 SDRAM，以 2×2 降采样并跳过未观测格的 log_odds。 */
     memset(snap_seen_bits, 0, sizeof(snap_seen_bits));
     const Cell *cells = g_build_map_cells;
     for (unsigned sy = 0; sy < SH; ++sy) {
@@ -179,7 +179,7 @@ void App_BuildMap_PublishSnapshot(void)
         }
     }
 
-    /* Pass 2: 全片内 SRAM 300x300 Execute 2x2 morphological closing (dilate -> erode). */
+    /* Pass 2: 在片内 SRAM 执行 2×2 膨胀和腐蚀。 */
     for (unsigned y = 0; y < SH; ++y) {
         const uint8_t *cur = &snap_obs[y * SW];
         const uint8_t *prev = (y > 0U) ? &snap_obs[(y - 1U) * SW] : NULL;
@@ -215,21 +215,18 @@ void App_BuildMap_PublishSnapshot(void)
     /* Pass 3: 从片内 SRAM 打包压缩，不再重复跨总线读取片外 SDRAM。 */
     packet[0] = 0xa5; packet[1] = 0x5a;
     packet[2] = (uint8_t)PAYLOAD_SIZE; packet[3] = (uint8_t)(PAYLOAD_SIZE >> 8);
-    packet[4] = 'M'; packet[5] = 6;
+    packet[4] = 'M'; packet[5] = 8;
     memcpy(packet + 6, &g_build_map_frames, 4);
     memcpy(packet + 10, &last_map_pose.x, 4);
     memcpy(packet + 14, &last_map_pose.y, 4);
     memcpy(packet + 18, &last_map_pose.theta, 4);
     packet[22] = have_map_pose ? 1U : 0U;
-    for (unsigned bi = 0; bi < CELLS_SIZE; ++bi) {
-        const unsigned i = bi * 4U;
-        const uint8_t bits = snap_seen_bits[bi >> 1U];
-        const unsigned shift = (bi & 1U) * 4U;
-        const unsigned v0 = encode_snapshot_val(snap_obs[i],      ((bits >> shift) & 1U) != 0U);
-        const unsigned v1 = encode_snapshot_val(snap_obs[i + 1U], ((bits >> (shift + 1U)) & 1U) != 0U);
-        const unsigned v2 = encode_snapshot_val(snap_obs[i + 2U], ((bits >> (shift + 2U)) & 1U) != 0U);
-        const unsigned v3 = encode_snapshot_val(snap_obs[i + 3U], ((bits >> (shift + 3U)) & 1U) != 0U);
-        packet[23U + bi] = (uint8_t)(v0 | (v1 << 2U) | (v2 << 4U) | (v3 << 6U));
+    uint8_t *packed = packet + 4U + HEADER_SIZE;
+    memset(packed, 0, CELLS_SIZE);
+    for (unsigned i = 0; i < BUILD_MAP_SNAPSHOT_CELLS; ++i) {
+        const bool observed = (snap_seen_bits[i >> 3U] & (1U << (i & 7U))) != 0U;
+        const unsigned value = encode_snapshot_val(snap_obs[i], observed);
+        packed[i >> 2U] |= (uint8_t)(value << ((i & 3U) * 2U));
     }
     static const uint16_t crc_table[16] = {
         0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401,

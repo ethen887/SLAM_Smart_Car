@@ -185,6 +185,14 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f && stop_out.w == 0.0f);
+
+    tracker.last_v = 0.95f;
+    target = 22U;
+    obs.bx = 2.06f;
+    NavTrackOutput slow_out;
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
+                    check_test_obstacle, &obs, &tcfg, &slow_out);
+    assert(slow_out.status == NAV_TRACK_DRIVE && slow_out.v > 0.0f && slow_out.v < 0.95f);
 }
 
 static NavTrackClearance check_side_wall(float x0, float y0, float x1, float y1, void *ctx)

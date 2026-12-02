@@ -6,8 +6,6 @@
 #include <math.h>
 #include <stddef.h>
 
-#define NAV_TRACKER_PI 3.14159265359f
-
 void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
 {
     if (!cfg) return;
@@ -26,10 +24,9 @@ void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
     cfg->rotate_enter_rad = 0.95f;
     cfg->rotate_exit_rad = 0.18f;
     cfg->rotate_angular_vel_rps = 1.50f;
-    cfg->goal_tolerance_m = 0.035f;
-    cfg->goal_yaw_tolerance_rad = 0.12f;
+    cfg->goal_tolerance_m = 0.08f;
     cfg->safety_margin_m = 0.12f;
-    cfg->max_collision_check_m = 1.20f;
+    cfg->max_collision_check_m = 1.50f;
 }
 
 void NavTracker_Reset(NavTracker *tracker)
@@ -38,11 +35,6 @@ void NavTracker_Reset(NavTracker *tracker)
     tracker->last_v = 0.0f;
     tracker->last_w = 0.0f;
     tracker->rotating_to_path = false;
-}
-
-static float wrap_angle(float angle)
-{
-    return atan2f(sinf(angle), cosf(angle));
 }
 
 static float clampf(float val, float lo, float hi)
@@ -73,6 +65,19 @@ static unsigned find_nearest_index(const NavPath *path, const NavVelocityProfile
         }
     }
     return best_idx;
+}
+
+bool NavTracker_AtGoal(const NavPath *path, const NavVelocityProfile *profile,
+                       Pose pose, unsigned target, float tolerance_m)
+{
+    if (!path || !profile || path->count <= 0 || profile->count != path->count ||
+        target >= (unsigned)path->count) {
+        return false;
+    }
+    const unsigned last = (unsigned)path->count - 1U;
+    const NavPathPoint *goal = &path->points[last];
+    return profile->s_m[last] - profile->s_m[target] <= 0.15f &&
+           hypotf(goal->x - pose.x, goal->y - pose.y) <= tolerance_m;
 }
 
 /** @brief 计算半径为 ld 的圆与前向路径段的精确交点，若全在圈内则取终点。 */
@@ -135,37 +140,57 @@ static float compute_rotate_w(float angle_err, float last_w, float dt,
     return clampf(w_raw, last_w - dw, last_w + dw);
 }
 
-/** @brief 沿时间有界前向预测圆弧做分段足迹碰撞检查，避免低速时除极小线速度导致圆弧失真。 */
-static NavTrackStatus check_arc_clearance(Pose pose, float v, float w,
-                                          float dist_limit, float safety_margin,
-                                          float max_decel, float max_check,
-                                          NavTrackSegmentCheck check_segment, void *ctx)
+/** @brief 在制动距离外预减速，制动距离内的障碍或边界保留原阻挡状态。 */
+static NavTrackStatus regulate_arc_clearance(Pose pose, float previous_v, float dt,
+                                             float dist_limit, const NavTrackerConfig *cfg,
+                                             NavTrackSegmentCheck check_segment, void *ctx,
+                                             float *v, float *w)
 {
-    if (!check_segment || v <= 0.01f) return NAV_TRACK_DRIVE;
-    const float t_horizon = fminf(v / max_decel + 0.15f, 0.60f);
-    /* 高速时检查完整制动距离，低速时保留现有前瞻。 */
-    const float stop_dist = v * v / (2.0f * max_decel) + fminf(0.15f * v, safety_margin);
-    float d_total = fmaxf(v * t_horizon, stop_dist);
-    if (d_total > max_check) d_total = max_check;
-    if (d_total > dist_limit) d_total = dist_limit;
+    if (!check_segment || *v <= 0.01f) return NAV_TRACK_DRIVE;
+    const float speed = fmaxf(*v, previous_v);
+    const float reaction_dist = fminf(0.15f * speed, cfg->safety_margin_m);
+    const float braking_factor = 2.0f * cfg->max_decel_mps2;
+    const float stop_dist = speed * speed / braking_factor + reaction_dist;
+    const float preview_dist = fminf(0.40f * speed, 0.30f);
+    const float d_total = fminf(stop_dist + preview_dist, fminf(cfg->max_collision_check_m, dist_limit));
     if (d_total <= 0.02f) return NAV_TRACK_DRIVE;
 
     const int arc_steps = (int)fmaxf(4.0f, ceilf(d_total / 0.10f));
-    const float sim_t = d_total / v;
     const float step_d = d_total / (float)arc_steps;
-    const float step_dt = sim_t / (float)arc_steps;
+    const float step_yaw = *w * step_d / *v;
     float cx = pose.x, cy = pose.y, cth = pose.theta;
 
     for (int s = 0; s < arc_steps; ++s) {
-        const float mid_th = cth + 0.5f * w * step_dt;
+        const float mid_th = cth + 0.5f * step_yaw;
         const float nx = cx + step_d * cosf(mid_th);
         const float ny = cy + step_d * sinf(mid_th);
         const NavTrackClearance clr = check_segment(cx, cy, nx, ny, ctx);
-        if (clr == NAV_TRACK_HIT_BOUNDARY) return NAV_TRACK_OUTSIDE;
-        if (clr == NAV_TRACK_HIT_OBSTACLE) return NAV_TRACK_BLOCKED;
+        if (clr != NAV_TRACK_CLEAR) {
+            /* 细化最后一段，避免把整段长度计入已被障碍占用的距离。 */
+            float lo = 0.0f, hi = 1.0f;
+            for (unsigned i = 0U; i < 3U; ++i) {
+                const float t = 0.5f * (lo + hi);
+                if (check_segment(cx, cy, cx + t * (nx - cx), cy + t * (ny - cy), ctx) == NAV_TRACK_CLEAR) {
+                    lo = t;
+                } else {
+                    hi = t;
+                }
+            }
+            const float free_dist = ((float)s + lo) * step_d;
+            if (free_dist <= stop_dist) {
+                return clr == NAV_TRACK_HIT_BOUNDARY ? NAV_TRACK_OUTSIDE : NAV_TRACK_BLOCKED;
+            }
+            const float available_dist = fmaxf(0.0f, free_dist - reaction_dist - preview_dist);
+            const float desired_v = sqrtf(braking_factor * available_dist);
+            const float min_v = fmaxf(cfg->min_approach_vel_mps, previous_v - cfg->max_decel_mps2 * dt);
+            const float reduced_v = fminf(*v, fmaxf(desired_v, min_v));
+            *w *= reduced_v / *v;
+            *v = reduced_v;
+            return NAV_TRACK_DRIVE;
+        }
         cx = nx;
         cy = ny;
-        cth += w * step_dt;
+        cth += step_yaw;
     }
     return NAV_TRACK_DRIVE;
 }
@@ -204,25 +229,12 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     const unsigned n = (unsigned)path->count;
     const NavPathPoint *goal = &path->points[n - 1U];
     const float remaining_s = profile->s_m[n - 1U] - profile->s_m[nearest];
-    const float dist_goal = hypotf(goal->x - pose.x, goal->y - pose.y);
 
-    // 1. 终点到达与最终航向精对准
-    if (remaining_s <= 0.15f && dist_goal <= local_cfg.goal_tolerance_m) {
-        const float yaw_err = wrap_angle(goal->theta - pose.theta);
-        if (n == 1U || fabsf(yaw_err) < local_cfg.goal_yaw_tolerance_rad) {
-            *io_target = n;
-            NavTracker_Reset(tracker);
-            out->status = NAV_TRACK_GOAL_REACHED;
-            return;
-        }
-        const float v_dec = fmaxf(0.0f, tracker->last_v - local_cfg.max_decel_mps2 * dt);
-        const float w_rot = compute_rotate_w(yaw_err, tracker->last_w, dt, &local_cfg);
-        tracker->last_v = v_dec;
-        tracker->last_w = w_rot;
-        tracker->rotating_to_path = true;
-        out->status = NAV_TRACK_DRIVE;
-        out->v = v_dec;
-        out->w = w_rot;
+    // 1. 路线末段只按目标位置判定到达。
+    if (NavTracker_AtGoal(path, profile, pose, nearest, local_cfg.goal_tolerance_m)) {
+        *io_target = n;
+        NavTracker_Reset(tracker);
+        out->status = NAV_TRACK_GOAL_REACHED;
         return;
     }
 
@@ -311,10 +323,9 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     }
 
     // 5. 随制动距离自适应延伸的圆弧碰撞检查
-    const NavTrackStatus clr = check_arc_clearance(
-        pose, v_out, w_out, remaining_s + 0.02f,
-        local_cfg.safety_margin_m, local_cfg.max_decel_mps2,
-        local_cfg.max_collision_check_m, check_segment, check_ctx);
+    const NavTrackStatus clr = regulate_arc_clearance(
+        pose, tracker->last_v, dt, remaining_s + 0.02f, &local_cfg,
+        check_segment, check_ctx, &v_out, &w_out);
     if (clr != NAV_TRACK_DRIVE) {
         NavTracker_Reset(tracker);
         out->status = clr;

@@ -43,7 +43,6 @@ typedef struct {
     float rotate_exit_rad;        /**< 退出原地对准的滞回阈值（rad）。 */
     float rotate_angular_vel_rps; /**< 原地对准/终点对向的最大角速度（rad/s）。 */
     float goal_tolerance_m;       /**< 终点位置容差（m）。 */
-    float goal_yaw_tolerance_rad; /**< 终点航向容差（rad）。 */
     float safety_margin_m;        /**< 制动距离之外追加的前向安全裕度（m）。 */
     float max_collision_check_m;  /**< 单周期前向圆弧碰撞检测最大长度（m）。 */
 } NavTrackerConfig;
@@ -74,6 +73,10 @@ void NavTracker_DefaultConfig(NavTrackerConfig *cfg);
  * @param[out] tracker 跟踪器状态指针。
  */
 void NavTracker_Reset(NavTracker *tracker);
+
+/** @brief 路线末段内进入目标位置容差即到达。 */
+bool NavTracker_AtGoal(const NavPath *path, const NavVelocityProfile *profile,
+                       Pose pose, unsigned target, float tolerance_m);
 
 /**
  * @brief 执行一个控制周期的纯跟踪计算、动态窗口限幅及圆弧防撞检查。

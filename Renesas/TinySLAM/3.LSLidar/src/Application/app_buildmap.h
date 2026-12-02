@@ -9,16 +9,16 @@
 #include "link_stm32.h"
 #include "slam_engine.h"
 
-#define BUILD_MAP_WIDTH 600
-#define BUILD_MAP_HEIGHT 600
+#define BUILD_MAP_WIDTH 350
+#define BUILD_MAP_HEIGHT 350
 #define BUILD_MAP_CELLS (BUILD_MAP_WIDTH * BUILD_MAP_HEIGHT)
 #define BUILD_MAP_RESOLUTION 0.04f
-#define BUILD_MAP_ORIGIN_X (-12.0f)
-#define BUILD_MAP_ORIGIN_Y (-12.0f)
-#define BUILD_MAP_SNAPSHOT_WIDTH 300
-#define BUILD_MAP_SNAPSHOT_HEIGHT 300
-#define BUILD_MAP_SNAPSHOT_CELLS (BUILD_MAP_SNAPSHOT_WIDTH * BUILD_MAP_SNAPSHOT_HEIGHT)
+#define BUILD_MAP_ORIGIN_X (-7.0f)
+#define BUILD_MAP_ORIGIN_Y (-7.0f)
 #define BUILD_MAP_SNAPSHOT_STEP 2
+#define BUILD_MAP_SNAPSHOT_WIDTH (BUILD_MAP_WIDTH / BUILD_MAP_SNAPSHOT_STEP)
+#define BUILD_MAP_SNAPSHOT_HEIGHT (BUILD_MAP_HEIGHT / BUILD_MAP_SNAPSHOT_STEP)
+#define BUILD_MAP_SNAPSHOT_CELLS (BUILD_MAP_SNAPSHOT_WIDTH * BUILD_MAP_SNAPSHOT_HEIGHT)
 
 /** @brief 地图及统计量保留在 RAM/SDRAM 中，可通过调试器观察。 */
 extern Map g_build_map;
@@ -27,7 +27,7 @@ extern uint8_t *g_build_map_obstacles; /**< 位于片外 SDRAM 的障碍分类/�
 extern uint32_t g_build_map_frames;
 extern uint32_t g_build_map_skipped_no_pose;
 extern uint32_t g_build_map_stream_dropped;
-extern bool g_build_map_send_raw_rays;     /**< 是否额外发送逐包 16 点原始射线流（默认 false，避免挤占 22.5 KB 快照发送缓冲）。 */
+extern bool g_build_map_send_raw_rays;     /**< 是否额外发送逐包 16 点原始射线流（默认 false，避免占用快照发送缓冲）。 */
 extern uint32_t g_build_map_snapshots_sent;/**< 累计成功写入 USB 发送缓冲的地图快照数量。 */
 extern uint32_t g_slam_scans;              /**< 累计完成的 360° 去畸变扫描帧数。 */
 extern uint32_t g_slam_keyframes;          /**< 当前 SLAM 关键帧数量。 */
@@ -41,7 +41,7 @@ extern float g_lidar_angle_sign;
 /** @brief 初始化真实数据建图模块与 SDRAM SLAM 工作区。 */
 void App_BuildMap_Init(void);
 
-/** @brief 打包并经 USB 发送当前前台闭运算障碍快照（版本 5）。 */
+/** @brief 打包并经 USB 发送当前前台闭运算障碍快照（版本 8）。 */
 void App_BuildMap_PublishSnapshot(void);
 
 /**

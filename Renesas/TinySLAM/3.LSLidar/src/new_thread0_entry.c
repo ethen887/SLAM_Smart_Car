@@ -116,8 +116,9 @@ void new_thread0_entry(void *pvParameters)
 
         // 底层解析：建图态执行 SLAM 建图与关键帧产出，导航/视觉态冻结地图仅持续修正位姿
         Stm32_Data_Process(stm32_snapshot);
-        App_BuildMap_SetLocalizationMode(g_navigation_state != NAV_IDLE);
-        LiDar_Data_Process(lidar_snapshot);
+        bool mapping = (g_navigation_state == NAV_IDLE);
+        App_BuildMap_SetLocalizationMode(!mapping);
+        LiDar_Data_Process(lidar_snapshot, mapping);
         K230_Data_Process(k230_snapshot);
 
         // 建图态下前台提交已重绘的 Back Map，并按需唤醒低优先级后端任务

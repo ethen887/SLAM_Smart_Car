@@ -13,8 +13,8 @@ void NavLocalMap_DefaultConfig(NavLocalMapConfig *cfg)
     cfg->resolution = 0.04f;
     cfg->min_range_m = 0.14f;
     cfg->max_range_m = 2.00f;
-    cfg->inscribed_radius_m = 0.17f;
-    cfg->inflation_radius_m = 0.34f;
+    cfg->inscribed_radius_m = NAV_BODY_RADIUS_M;
+    cfg->inflation_radius_m = NAV_BODY_RADIUS_M + NAV_OBSTACLE_MARGIN_M;
     cfg->cost_scaling_factor = 10.0f;
     cfg->hit_increment = 90U;
     cfg->clear_decrement = 55U;

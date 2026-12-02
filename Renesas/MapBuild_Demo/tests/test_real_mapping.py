@@ -81,13 +81,13 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(obstacle_boxes(mask, 2), [(0, 0, 4, 2)])
         self.assertEqual(obstacle_boxes(np.ones((300, 300), dtype=bool)), [(0, 0, 300, 300)])
 
-    def test_real_map_covers_twenty_four_meters(self):
+    def test_real_map_covers_fourteen_meters(self):
         cfg = real_map_settings()
-        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 24.0)
-        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 24.0)
-        self.assertEqual((cfg['width'], cfg['height']), (600, 600))
+        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 14.0)
+        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 14.0)
+        self.assertEqual((cfg['width'], cfg['height']), (350, 350))
         self.assertEqual(cfg['resolution'], 0.04)
-        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-12.0, -12.0))
+        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-7.0, -7.0))
 
     def test_first_pose_centers_map_without_rotating_frame(self):
         origin = (3.0, -5.0)
@@ -112,7 +112,7 @@ class RealStreamTest(unittest.TestCase):
         cells = np.zeros((300, 300), dtype=np.uint8)
         cells[0, 1] = 2
         window = SimpleNamespace(
-            cells=cells,
+            cells=cells, map_span=24.0,
             ax=Figure().add_subplot(111), canvas=SimpleNamespace(draw_idle=Mock()))
         RealMappingWindow.draw(window, (0, 0, 0))
         image = np.array(window.ax.images[0].get_array())
@@ -123,9 +123,16 @@ class RealStreamTest(unittest.TestCase):
         np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0.45], [0, 0]), atol=1e-8)
         RealMappingWindow.draw(window, (0, 0, math.pi / 2))
         np.testing.assert_array_equal(image, window.ax.images[0].get_array())
-        self.assertEqual(window.ax.get_xlim(), (-12, 12))
-        self.assertEqual(window.ax.get_ylim(), (-12, 12))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-12, 12, -12, 12))
+        self.assertEqual(window.ax.get_xlim(), (-7, 7))
+        self.assertEqual(window.ax.get_ylim(), (-7, 7))
         np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0], [0, 0.45]), atol=1e-8)
+        window.map_span = 14.0
+        window.cells = np.zeros((175, 175), dtype=np.uint8)
+        RealMappingWindow.draw(window, (0, 0, 0))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-7, 7, -7, 7))
+        self.assertEqual(window.ax.get_xlim(), (-7, 7))
+        self.assertEqual(window.ax.get_ylim(), (-7, 7))
 
     def test_snapshot_fragmented_and_reconnect(self):
         cells = np.zeros(10000, dtype=np.uint8)
@@ -163,6 +170,33 @@ class RealStreamTest(unittest.TestCase):
                 legacy[-2:] = struct.pack('<H', crc16(legacy[2:-2]))
                 self.assertEqual(StreamParser().feed(legacy)[0][4], span)
         self.assertEqual(parser.bad, 0)
+
+    def test_v7_and_v8_snapshots_interleaved_with_navigation_path(self):
+        def framed(payload):
+            body = struct.pack('<H', len(payload)) + payload
+            return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+
+        path = framed(b'P\x01\x2a\x00' + struct.pack('<H', 490) + struct.pack('<ff', 1.0, -2.0) * 490)
+        for version, size, span, wire_size in ((7, 125, 10.0, len(path)), (8, 175, 14.0, 7682)):
+            with self.subTest(version=version):
+                # Both grids leave one cell in the last packed byte.
+                cells = np.zeros(size * size, dtype=np.uint8)
+                cells[:4] = [0, 1, 2, 3]
+                cells[-1] = 2
+                groups = np.pad(cells, (0, 3)).reshape(-1, 4)
+                packed = (groups * np.array([1, 4, 16, 64], dtype=np.uint8)).sum(axis=1).astype(np.uint8)
+                payload = bytes((ord('M'), version)) + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
+                snapshot = framed(payload + packed.tobytes())
+                self.assertEqual(len(snapshot), wire_size)
+                parser = StreamParser()
+                self.assertEqual(parser.feed(snapshot[:5]), [])
+                row, decoded_path = parser.feed(snapshot[5:] + path)
+                self.assertEqual(row[:3], ('map', 42, (1.0, -2.0, 0.25)))
+                self.assertEqual(row[3].shape, (size, size))
+                np.testing.assert_array_equal(row[3].ravel(), cells)
+                self.assertEqual(row[4], span)
+                self.assertEqual(decoded_path, ('path', 42, ((1.0, -2.0),) * 490))
+                self.assertEqual(parser.bad, 0)
 
     def test_obstacle_boxes_use_closed_cells(self):
         mask = np.zeros((8, 8), dtype=bool)

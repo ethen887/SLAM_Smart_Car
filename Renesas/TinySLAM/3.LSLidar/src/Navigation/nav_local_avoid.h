@@ -42,7 +42,7 @@ typedef enum {
 
 /** @brief 动态避障控制器参数。 */
 typedef struct {
-    float corridor_lookahead_m;   /**< 全局路径前向动态障碍检测走廊长度（m）。 */
+    float corridor_lookahead_m;   /**< 全局路径前向动态障碍检测走廊的最大长度（m）。 */
     float rejoin_lookahead_m;     /**< 绕行回归参考路径的最小前瞻弧长（m）。 */
     float max_rejoin_search_m;    /**< 回归点被占时继续沿路径前搜的最大弧长（m）。 */
     float avoid_max_linear_mps;   /**< 局部绕行最高线速度（m/s）。 */

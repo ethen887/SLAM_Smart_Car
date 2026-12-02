@@ -107,8 +107,9 @@ typedef struct {
     SlamGraphEdge pending_loop_edge; /**< 后台待提交的回环边（避免直接改写前台边表）。 */
     bool has_pending_loop_edge;    /**< 是否存在待提交的回环边。 */
     bool has_loop_verify;          /**< 是否存在待连续两帧一致性确认的大跳变回环候选。 */
-    uint16_t loop_verify_kf;       /**< 上一次待确认回环候选的关键帧下标。 */
-    Pose loop_verify_delta;        /**< 上一次待确认回环候选的相对修正量。 */
+    uint16_t loop_verify_kf;       /**< 上一次待确认回环的当前关键帧下标。 */
+    uint16_t loop_verify_history_kf; /**< 上一次待确认回环的历史链中心下标。 */
+    Pose loop_verify_transform;    /**< 上次候选把前台位姿变换到回环匹配位姿的修正。 */
     volatile bool backend_busy;    /**< 后台任务正在执行标志（触发前台记录增量帧）。 */
     volatile bool backend_ready_to_commit; /**< Back Map 重绘完成、等待前台提交交换标志。 */
     uint16_t pending_count;        /**< 后台运行期间暂存的增量扫描数量。 */

@@ -116,7 +116,7 @@ int main()
     Buffers buffers(w, h);
     std::vector<Cell> cells(w * h, Cell{-1, 0, 1});
     Map map{{w, h, 0.04f, -6, -6, -0.4f, 0.85f, -4, 4}, cells.data(), nullptr};
-    NavCostmapConfig costs{1.5f, 0.08f, 0.20f, 3, false, false};
+    NavCostmapConfig costs{1.5f, 0.08f, 0.20f, 3, false, false, false};
     NavCostmap view{};
     auto build = [&] {
         assert(NavCostmap_Build(&map, &costs, buffers.costs.data(), buffers.costs.size(),
@@ -191,20 +191,20 @@ int main()
     goal.theta = 1.2f;
     assert(app_plan() == NAV_PLAN_OK && path.count == 1 && path.points[0].theta == goal.theta);
 
-    // Five one-cell-wide turns force more output points than NavPath can hold.
-    constexpr int left = 10, right = 289, bottom = 30;
+    // A one-cell-wide path advances one cell per point; six lanes exceed the 1500-point buffer.
+    constexpr int left = 10, right = 289, bottom = 30, lanes = 6;
     std::fill(field_cells.begin(), field_cells.end(), Cell{2, 0, 1});
-    for (int lane = 0; lane < 5; ++lane) {
+    for (int lane = 0; lane < lanes; ++lane) {
         int row = bottom + 4 * lane;
         for (int x = left; x <= right; ++x) field_cells[row * 300 + x].log_odds = -1;
-        if (lane < 4) {
+        if (lane < lanes - 1) {
             int x = lane % 2 == 0 ? right : left;
             for (int y = 1; y < 4; ++y) field_cells[(row + y) * 300 + x].log_odds = -1;
         }
     }
     NavCostmap geometry{300, 300, 0.04f, -6, -6, field.costs.data()};
     robot = center(geometry, left, bottom);
-    goal = center(geometry, right, bottom + 16);
+    goal = center(geometry, left, bottom + 4 * (lanes - 1));
     costs.inscribed_radius_m = costs.inflation_radius_m = 0;
     assert(app_plan() == NAV_PLAN_PATH_FULL && path.count == 0);
 

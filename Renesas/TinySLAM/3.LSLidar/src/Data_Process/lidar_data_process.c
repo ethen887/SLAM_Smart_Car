@@ -22,6 +22,50 @@ static size_t lidar_tail_len;
 /* Must match UART1 in configuration.xml (8N1). */
 #define LIDAR_UART_BAUD 230400U
 
+/* Odometry arrives in bursts. At full UART rate, 64 packets cover over 150 ms. */
+#define MAPPING_PACKET_WAIT_US 120000ULL
+#define MAPPING_PACKET_CAPACITY 64U
+typedef struct {
+    uint64_t time_us;
+    OnePointDef points[POINT_PER_PACK];
+} MappingPacket;
+static MappingPacket mapping_packets[MAPPING_PACKET_CAPACITY];
+static uint16_t mapping_head, mapping_count;
+
+static void consume_mapping_packet(const Stm32PoseDef *pose)
+{
+    App_BuildMap_OnPoints(mapping_packets[mapping_head].points, POINT_PER_PACK, pose);
+    mapping_head = (uint16_t)((mapping_head + 1U) % MAPPING_PACKET_CAPACITY);
+    mapping_count--;
+}
+
+static void drain_mapping_packets(void)
+{
+    uint64_t now = gpt_get_timestamp_us();
+    while (mapping_count > 0U) {
+        uint64_t packet_time = mapping_packets[mapping_head].time_us;
+        Stm32PoseDef pose;
+        PoseLookupResult result = stm32_pose_bracket(packet_time, &pose);
+        if (result == POSE_LOOKUP_WAIT &&
+            (now < packet_time || now - packet_time < MAPPING_PACKET_WAIT_US)) {
+            break;
+        }
+        consume_mapping_packet(result == POSE_LOOKUP_READY ? &pose : NULL);
+    }
+}
+
+static void enqueue_mapping_packet(const OnePointDef *points, uint64_t time_us)
+{
+    if (mapping_count == MAPPING_PACKET_CAPACITY) {
+        drain_mapping_packets();
+        if (mapping_count == MAPPING_PACKET_CAPACITY) consume_mapping_packet(NULL);
+    }
+    uint16_t tail = (uint16_t)((mapping_head + mapping_count) % MAPPING_PACKET_CAPACITY);
+    mapping_packets[tail].time_us = time_us;
+    memcpy(mapping_packets[tail].points, points, sizeof(mapping_packets[tail].points));
+    mapping_count++;
+}
+
 uint32_t lidar_data_snapshot(void) { return lidar_written; }
 
 // ★ 定义全局雷达点云与标志位实体
@@ -66,8 +110,9 @@ void lidar_dma_callback(transfer_callback_args_t *p_args)
     lidar_written++;
 }
 
-void LiDar_Data_Process(uint32_t snapshot)
+void LiDar_Data_Process(uint32_t snapshot, bool mapping)
 {
+    if (!mapping) mapping_count = 0U;
     while ((int32_t)(snapshot - lidar_read) > 0)
     {
         static uint8_t uart2_tx_buffer[LIDAR_DATA_BLOCK_SIZE + LIDAR_N10_FRAME_SIZE - 1U];
@@ -111,13 +156,17 @@ void LiDar_Data_Process(uint32_t snapshot)
                 {
                     if(lidar_n10_parse_points(frame_data, local_points[frame_idx], POINT_PER_PACK) != NULL)
                     {
-                        Stm32PoseDef pose;
                         /* Mid-frame reception time gives each packet its own pose.
                          * The physical sampling/transport delay is still unknown. */
                         size_t bytes_after_midpoint = raw_data_left - found_offset - LIDAR_N10_FRAME_SIZE / 2U;
                         uint64_t frame_time = stream_time_before_end(block_time, bytes_after_midpoint, LIDAR_UART_BAUD);
-                        App_BuildMap_OnPoints(local_points[frame_idx], POINT_PER_PACK,
-                                              stm32_pose_at(frame_time, &pose) ? &pose : NULL);
+                        if (mapping) {
+                            enqueue_mapping_packet(local_points[frame_idx], frame_time);
+                        } else {
+                            Stm32PoseDef pose;
+                            App_BuildMap_OnPoints(local_points[frame_idx], POINT_PER_PACK,
+                                                  stm32_pose_at(frame_time, &pose) ? &pose : NULL);
+                        }
                         frame_idx++;
                     }
                     offset += found_offset + LIDAR_N10_FRAME_SIZE;
@@ -138,4 +187,5 @@ void LiDar_Data_Process(uint32_t snapshot)
             }
         }
     }
+    if (mapping) drain_mapping_packets();
 }

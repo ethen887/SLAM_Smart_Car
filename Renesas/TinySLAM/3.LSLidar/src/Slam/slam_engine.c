@@ -133,7 +133,8 @@ void Slam_Reset(SlamEngine *engine)
     memset(&engine->pending_loop_edge, 0, sizeof(engine->pending_loop_edge));
     engine->has_loop_verify = false;
     engine->loop_verify_kf = 0U;
-    engine->loop_verify_delta = (Pose){0.0f, 0.0f, 0.0f};
+    engine->loop_verify_history_kf = 0U;
+    engine->loop_verify_transform = (Pose){0.0f, 0.0f, 0.0f};
     engine->backend_busy = false;
     engine->backend_ready_to_commit = false;
     engine->pending_count = 0U;
@@ -285,7 +286,10 @@ bool Slam_BackendStep(SlamEngine *engine)
             best_cand = (int)k;
         }
     }
-    if (best_cand < 0 || n_edges >= engine->ws.max_edges) return false;
+    if (best_cand < 0 || n_edges >= engine->ws.max_edges) {
+        engine->has_loop_verify = false;
+        return false;
+    }
 
     engine->backend_busy = true;
     engine->stats.loop_candidates++;
@@ -326,25 +330,30 @@ bool Slam_BackendStep(SlamEngine *engine)
     engine->stats.last_loop = loop_match;
 
     if (!matched || !loop_match.valid || loop_match.degenerate) {
+        engine->has_loop_verify = false;
         engine->backend_busy = false;
         engine->pending_count = 0U;
         return false;
     }
 
-    // 对大幅跳变且未达到极高置信度的回环要求连续两帧几何一致确认，防止对称障碍物误触发
+    // 大幅修正须由相邻关键帧在同一段历史轨迹上复核，防止重复结构造成高分误匹配。
     Pose corr = Slam_PoseRelative(curr_kf->pose, loop_match.pose);
     bool large_jump = (hypotf(corr.x, corr.y) > 0.20f) || (fabsf(corr.theta) > 0.15f);
-    bool ultra_confident = (loop_match.score >= 0.85f) && (loop_match.hit_ratio >= 0.82f);
-    if (large_jump && !ultra_confident) {
+    if (large_jump) {
+        Pose predicted = Slam_PoseCompose(engine->loop_verify_transform, curr_kf->pose);
+        int history_delta = best_cand - (int)engine->loop_verify_history_kf;
         bool consistent = engine->has_loop_verify &&
-                          (curr_idx <= (uint16_t)(engine->loop_verify_kf + 3U)) &&
-                          (hypotf(corr.x - engine->loop_verify_delta.x,
-                                  corr.y - engine->loop_verify_delta.y) < 0.15f) &&
-                          (fabsf(Slam_NormalizeAngle(corr.theta - engine->loop_verify_delta.theta)) < 0.12f);
+                          curr_idx > engine->loop_verify_kf &&
+                          curr_idx - engine->loop_verify_kf <= 3 &&
+                          history_delta >= -half && history_delta <= half &&
+                          hypotf(loop_match.pose.x - predicted.x,
+                                 loop_match.pose.y - predicted.y) < 0.15f &&
+                          fabsf(Slam_NormalizeAngle(loop_match.pose.theta - predicted.theta)) < 0.12f;
         if (!consistent) {
             engine->has_loop_verify = true;
             engine->loop_verify_kf = curr_idx;
-            engine->loop_verify_delta = corr;
+            engine->loop_verify_history_kf = (uint16_t)best_cand;
+            engine->loop_verify_transform = Slam_ComputeMapToOdom(loop_match.pose, curr_kf->pose);
             engine->backend_busy = false;
             engine->pending_count = 0U;
             return false;

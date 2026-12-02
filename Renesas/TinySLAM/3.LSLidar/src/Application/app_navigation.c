@@ -356,7 +356,8 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out)
 /** @brief 50 Hz 速度自适应 RPP 路径跟踪 + 动态避障绕行与融合重规划。 */
 static void follow(Pose pose, float dt, uint64_t now)
 {
-    if (g_nav_dynamic_avoid_enabled) {
+    if (g_nav_dynamic_avoid_enabled &&
+        !NavTracker_AtGoal(&g_nav_path, &g_nav_profile, pose, target, tracker_cfg.goal_tolerance_m)) {
         App_NavigationPlan_SyncLocalMap(pose, (uint32_t)(now / 1000ULL), false);
 
         NavAvoidOutput avoid_out;

@@ -35,7 +35,6 @@ static void ensure_local_map_ready(void)
     }
 }
 
-#define BODY_RADIUS_M 0.15f /**< 差速底盘按半径 15 cm 的圆形足迹检查。 */
 #define OCCUPIED_LOG_ODDS 1.5f /**< 与原有底盘障碍检查一致。 */
 #define NAVFN_QUEUE_SIZE 10000U /**< 与参考 NavFn 的 PRIORITYBUFSIZE 一致。 */
 
@@ -54,12 +53,14 @@ static NavFootprint check_static_footprint(float x, float y)
         gx >= map->c.width || gy >= map->c.height) return NAV_FOOTPRINT_OUTSIDE;
 
     int cx = (int)gx, cy = (int)gy;
-    int r = (int)ceilf(BODY_RADIUS_M / map->c.resolution);
+    const float radius_cells = NAV_BODY_RADIUS_M / map->c.resolution;
+    const float radius_sq = radius_cells * radius_cells;
+    int r = (int)ceilf(radius_cells);
     if (cx - r < 0 || cy - r < 0 || cx + r >= map->c.width || cy + r >= map->c.height)
         return NAV_FOOTPRINT_OUTSIDE;
     for (int dy = -r; dy <= r; ++dy) {
         for (int dx = -r; dx <= r; ++dx) {
-            if (dx * dx + dy * dy > r * r) continue;
+            if (dx * dx + dy * dy > radius_sq) continue;
             const Cell *cell = &map->cells[(cy + dy) * map->c.width + cx + dx];
             if (cell->observed && cell->log_odds >= OCCUPIED_LOG_ODDS) return NAV_FOOTPRINT_BLOCKED;
         }
@@ -199,12 +200,13 @@ NavPlanResult App_NavigationPlan_CreateWithLocal(float x, float y, bool include_
 
     static float line[BUILD_MAP_WIDTH], breakpoints[BUILD_MAP_WIDTH + 1];
     static int sites[BUILD_MAP_WIDTH];
-    static uint8_t lut[1002]; /**< 0.36 m 膨胀半径按 0.04 m 栅格向上取整后的查表空间。 */
+    static uint8_t lut[1002]; /**< 全局代价地图的距离膨胀查表空间。 */
     const NavCostmapConfig costs = {
         .occupied_log_odds = OCCUPIED_LOG_ODDS,
-        .inscribed_radius_m = 0.17f,
-        .inflation_radius_m = 0.36f,
-        .cost_scaling_factor = 10.0f
+        .inscribed_radius_m = NAV_BODY_RADIUS_M,
+        .inflation_radius_m = NAV_BODY_RADIUS_M + NAV_OBSTACLE_MARGIN_M,
+        .cost_scaling_factor = 10.0f,
+        .limit_inflation_to_radius = true
     };
     const NavFnConfig config = {.allow_unknown = false};
     Pose start;

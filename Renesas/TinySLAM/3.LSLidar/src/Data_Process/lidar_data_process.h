@@ -25,7 +25,7 @@ typedef struct{
 /** 启动雷达接收；成功时返回 FSP_SUCCESS。 */
 fsp_err_t lidar_data_process_init(void);
 uint32_t lidar_data_snapshot(void);
-void LiDar_Data_Process(uint32_t snapshot);
+void LiDar_Data_Process(uint32_t snapshot, bool mapping);
 extern volatile uint32_t g_lidar_blocks_overwritten;
 
 // ★ 暴露给主循环建图使用的全局雷达点云

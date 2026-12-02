@@ -38,6 +38,8 @@ with tempfile.TemporaryDirectory(prefix='navigation-tests-') as temporary:
         ('split_frames', [root/'STM32_F103/App', ra/'Data_Process', ra/'Device'],
          [root/'tools/tests/real_mapping/test_split_frames.c', ra/'Device/link_stm32.c',
           ra/'Device/lidar_n10.c', root/'STM32_F103/App/host_protocol.c']),
+        ('pose_timing', [ra/'Data_Process', ra/'Device'],
+         [root/'tools/tests/real_mapping/test_pose_timing.c']),
     ):
         output = Path(temporary) / (name + '.exe')
         subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror',

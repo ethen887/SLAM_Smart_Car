@@ -3,6 +3,32 @@
 #include <math.h>
 #include <stdio.h>
 
+static void test_mapping_waits_for_odom_batch(void)
+{
+    TimedPose history[6] = {
+        {100000, {.x = 0.00f, .yaw = 0.00f}},
+        {110000, {.x = 0.01f, .yaw = 0.02f}},
+        {120000, {.x = 0.02f, .yaw = 0.04f}},
+        {130000, {.x = 0.03f, .yaw = 0.06f}},
+        {140000, {.x = 0.04f, .yaw = 0.08f}},
+        {150000, {.x = 0.05f, .yaw = 0.10f}},
+    };
+    Stm32PoseDef pose;
+    const uint64_t packet_time = 145000;
+    /* Before the next burst, the old path uses the pose from 45 ms earlier. */
+    assert(pose_history_at(history, 6, 1, packet_time, 500000, &pose) && pose.x == 0.0f);
+    assert(pose_history_bracket(history, 6, 0, packet_time, 30000, &pose) == POSE_LOOKUP_WAIT);
+    assert(pose_history_bracket(history, 6, 1, packet_time, 30000, &pose) == POSE_LOOKUP_WAIT);
+    assert(pose_history_bracket(history, 6, 6, packet_time, 30000, &pose) == POSE_LOOKUP_READY);
+    assert(fabsf(pose.x - 0.045f) < 1e-6f && fabsf(pose.yaw - 0.09f) < 1e-6f);
+
+    history[0] = (TimedPose){200000, {.x = 0.10f}};
+    assert(pose_history_bracket(history, 6, 7, 105000, 30000, &pose) == POSE_LOOKUP_UNAVAILABLE);
+    assert(pose_history_bracket(history, 6, 7, 170000, 30000, &pose) == POSE_LOOKUP_UNAVAILABLE);
+    assert(pose_history_bracket(history, 6, 7, 200000, 30000, &pose) == POSE_LOOKUP_READY);
+    assert(pose.x == 0.10f);
+}
+
 int main(void)
 {
     assert(stream_time_before_end(1000000, 1152, 115200) == 900000);
@@ -33,5 +59,6 @@ int main(void)
     history[0] = (TimedPose){400000, {.x = 6}};
     assert(pose_history_at(history, 3, 4, 350000, 500000, &pose));
     assert(fabsf(pose.x - 5) < 1e-5f);
+    test_mapping_waits_for_odom_batch();
     puts("pose timing tests passed");
 }

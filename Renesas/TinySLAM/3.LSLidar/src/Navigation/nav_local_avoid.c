@@ -149,9 +149,10 @@ static bool corridor_has_dynamic_obstacle(const NavPath *path, const NavVelocity
             return true;
         }
         if (i + 1U < n) {
+            const float mid_dist = 0.5f * (profile->s_m[i] + profile->s_m[i + 1U]) - s0;
             const float nx = path->points[i + 1U].x;
             const float ny = path->points[i + 1U].y;
-            if (hypotf(nx - px, ny - py) > 0.06f) {
+            if (mid_dist <= corridor_len && hypotf(nx - px, ny - py) > 0.06f) {
                 const float mx = 0.5f * (px + nx);
                 const float my = 0.5f * (py + ny);
                 if (query_cost(dyn_fn, dyn_ctx, mx, my) >= NAV_COST_INSCRIBED) {
@@ -591,8 +592,12 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         return;
     }
 
+    /* 低速时仅让近处障碍触发绕行，高速时按制动距离提前接管。 */
+    const float speed = fmaxf(0.0f, last_v);
+    const float stop_dist = speed * speed / (2.0f * local_cfg.max_decel_mps2) + 0.15f * speed;
+    const float lookahead = fminf(local_cfg.corridor_lookahead_m, fmaxf(0.30f, stop_dist));
     const bool dyn_blocked = corridor_has_dynamic_obstacle(
-        path, profile, nearest, local_cfg.corridor_lookahead_m, dyn_cost_fn, dyn_ctx);
+        path, profile, nearest, lookahead, dyn_cost_fn, dyn_ctx);
 
     if (avoid->mode == NAV_AVOID_PASS_THROUGH) {
         if (!dyn_blocked && !tracker_blocked) {

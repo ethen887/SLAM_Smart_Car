@@ -245,6 +245,50 @@ static void test_pose_graph_loop_closure(void)
            before_err, after_err, final_cost);
 }
 
+static void test_large_loop_requires_confirmation(SlamEngine *eng)
+{
+    Slam_Reset(eng);
+    Slam_SetMode(eng, SLAM_MODE_MAPPING);
+    Pose start = {-1.2f, -1.2f, 0.2f};
+    Ray rays[180];
+    simulate_room_scan(start, 180, rays);
+    SlamScan scan;
+    assert(SlamScanAccum_FromFullScan(rays, 180, start, 0.05f, 6.0f, &scan));
+    uint16_t current = eng->cfg.loop_min_kf_gap;
+    for (uint16_t i = 0; i <= current; ++i) {
+        SlamKeyframe *kf = &eng->ws.keyframes[i];
+        kf->pose = i < 2U ? start : (Pose){0.0f, 1.5f, 0.0f};
+        kf->odom_pose = kf->pose;
+        kf->scan = scan;
+    }
+    Pose correction = {0.27f, -0.08f, 0.18f};
+    eng->ws.keyframes[current].pose = Slam_PoseCompose(Slam_PoseInverse(correction), start);
+    eng->ws.keyframes[current].odom_pose = eng->ws.keyframes[current].pose;
+    eng->kf_count = (uint16_t)(current + 1U);
+    Cell *front = Slam_GetFrontMap(eng)->cells;
+    assert(!Slam_BackendStep(eng));
+    assert(eng->stats.last_loop.valid && !eng->stats.last_loop.degenerate);
+    assert(eng->stats.last_loop.score >= 0.85f && eng->stats.last_loop.hit_ratio >= 0.82f);
+    assert(eng->has_loop_verify && !Slam_CommitBackend(eng) && Slam_GetFrontMap(eng)->cells == front);
+    assert(!Slam_BackendStep(eng));
+
+    Pose next = {-1.16f, -1.23f, 0.49f};
+    simulate_room_scan(next, 180, rays);
+    SlamKeyframe *next_kf = &eng->ws.keyframes[current + 1U];
+    next_kf->pose = Slam_PoseCompose(Slam_PoseInverse(correction), next);
+    next_kf->odom_pose = next_kf->pose;
+    assert(SlamScanAccum_FromFullScan(rays, 180, next_kf->odom_pose, 0.05f, 6.0f, &next_kf->scan));
+    eng->kf_count++;
+    for (uint16_t i = 1; i < eng->kf_count; ++i) {
+        Pose relative = Slam_PoseRelative(eng->ws.keyframes[i - 1U].pose, eng->ws.keyframes[i].pose);
+        eng->ws.edges[eng->edge_count++] = (SlamGraphEdge){
+            (uint16_t)(i - 1U), i, relative, eng->cfg.odom_info_xy, eng->cfg.odom_info_theta, 0U
+        };
+    }
+    assert(Slam_BackendStep(eng) && Slam_CommitBackend(eng));
+    assert(eng->stats.loop_closures == 1U && Slam_GetFrontMap(eng)->cells != front);
+}
+
 static void test_full_engine_and_localization_mode(void)
 {
     MapConfig mcfg = {160, 160, 0.04f, -3.2f, -3.2f, -0.4f, 0.85f, -4.0f, 4.0f};
@@ -356,6 +400,10 @@ static void test_full_engine_and_localization_mode(void)
     assert(memcmp(snapshot, Slam_GetFrontMap(&eng)->cells, cells * sizeof(Cell)) == 0);
     assert(hypotf(loc_est.x - true_p.x, loc_est.y - true_p.y) < 0.08f);
 
+    printf("[PASS] test_full_engine_and_localization_mode (max_odom_err=%.3fm -> max_slam_err=%.4fm, loops=%u)\n",
+           max_odom_err, max_slam_err, eng.stats.loop_closures);
+    test_large_loop_requires_confirmation(&eng);
+
     free(snapshot);
     free(ws.front_cells); free(ws.front_marks); free(ws.back_cells); free(ws.back_marks);
     free(ws.front_lik_fine); free(ws.front_lik_coarse);
@@ -365,8 +413,6 @@ static void test_full_engine_and_localization_mode(void)
     free(ws.graph_ws.pcg_r); free(ws.graph_ws.pcg_z); free(ws.graph_ws.pcg_p);
     free(ws.graph_ws.pcg_ap); free(ws.graph_ws.trial_poses); free(ws.pending_scans);
     free(ws.front_rays); free(ws.back_rays);
-    printf("[PASS] test_full_engine_and_localization_mode (max_odom_err=%.3fm -> max_slam_err=%.4fm, loops=%u)\n",
-           max_odom_err, max_slam_err, eng.stats.loop_closures);
 }
 
 int main(void)

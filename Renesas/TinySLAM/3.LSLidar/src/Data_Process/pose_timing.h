@@ -28,6 +28,12 @@ static inline Stm32PoseDef pose_interpolate(const Stm32PoseDef *a, const Stm32Po
 
 typedef struct { uint64_t receive_us; Stm32PoseDef pose; } TimedPose;
 
+typedef enum {
+    POSE_LOOKUP_WAIT,
+    POSE_LOOKUP_UNAVAILABLE,
+    POSE_LOOKUP_READY
+} PoseLookupResult;
+
 typedef struct {
     bool initialized;
     uint32_t base_ms;
@@ -81,6 +87,34 @@ static inline bool pose_history_at(const TimedPose *history, uint32_t capacity, 
         after = entry;
     }
     return false;
+}
+
+/* For mapping, only accept an exact sample or interpolate across a short gap. */
+static inline PoseLookupResult pose_history_bracket(const TimedPose *history, uint32_t capacity,
+                                                     uint32_t total, uint64_t time_us,
+                                                     uint64_t max_gap_us, Stm32PoseDef *out)
+{
+    uint32_t count = total < capacity ? total : capacity;
+    if (count == 0U || history[(total - 1U) % capacity].receive_us < time_us) {
+        return POSE_LOOKUP_WAIT;
+    }
+    const TimedPose *after = NULL;
+    for (uint32_t i = 0; i < count; ++i) {
+        const TimedPose *before = &history[(total - 1U - i) % capacity];
+        if (before->receive_us == time_us) {
+            *out = before->pose;
+            return POSE_LOOKUP_READY;
+        }
+        if (before->receive_us < time_us) {
+            uint64_t gap = after->receive_us - before->receive_us;
+            if (gap > max_gap_us) return POSE_LOOKUP_UNAVAILABLE;
+            float fraction = (float)(time_us - before->receive_us) / (float)gap;
+            *out = pose_interpolate(&before->pose, &after->pose, fraction);
+            return POSE_LOOKUP_READY;
+        }
+        after = before;
+    }
+    return POSE_LOOKUP_UNAVAILABLE;
 }
 
 #endif

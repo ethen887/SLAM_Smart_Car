@@ -16,6 +16,7 @@ static Pose robot;
 static uint8_t rx[32], path_frame[12 + 8 * NAV_PATH_MAX_POINTS], reported_state, reported_error;
 static unsigned rx_pos, rx_len, mode_out, path_frames, path_length;
 static float velocity, angular, peak_velocity;
+static const float goal_tolerance_m = 0.08f;
 static void (*uart_callback)(uart_callback_args_t *);
 
 static uint16_t checksum(const uint8_t *p, unsigned n)
@@ -57,8 +58,8 @@ bool UsbSerial_send(const uint8_t *p, uint32_t n)
         memcpy(path_frame, p, n);
         path_length = n;
         ++path_frames;
-    } else if (n == 22525U) {
-        assert(p[4] == 'M');
+    } else if (p[4] == 'M') {
+        assert(n == 7682U && p[5] == 8);
     } else {
         assert(n >= 23U && n == (uint32_t)(23U + 8U * p[20]));
     }
@@ -144,6 +145,10 @@ static void test_dynamic_start(void)
     App_NavigationPlan_SyncLocalMap(scanner, now_ms, false);
     assert(App_NavigationPlan_QueryDynamicCost(0.46f, 0.02f) == NAV_COST_FREE);
     assert(App_NavigationPlan_QueryFusedCost(0.46f, 0.02f) == NAV_COST_LETHAL);
+    assert(App_NavigationPlan_QueryFusedCost(0.58f, 0.02f) == NAV_COST_INSCRIBED);
+    const uint8_t soft_cost = App_NavigationPlan_QueryFusedCost(0.66f, 0.02f);
+    assert(soft_cost > NAV_COST_FREE && soft_cost < NAV_COST_INSCRIBED);
+    assert(App_NavigationPlan_QueryFusedCost(0.70f, 0.02f) == NAV_COST_FREE);
 
     /* 起步前窗口内的真实障碍须保留其地图坐标，即使强刷静态层。 */
     const Pose shifted_scan = {0.02f, 0.10f, 0.0f};
@@ -171,7 +176,7 @@ static void test_blocked_start(bool persistent)
     preview(12, 0.0f, 1.2f);
     const unsigned path_count = (unsigned)g_nav_path.count;
     const Ray near_hit = {.distance = 0.15f, .hit = 1};
-    const Pose forward_scanner = {0.02f, 0.02f, robot.theta};
+    const Pose forward_scanner = {0.02f, 0.0f, robot.theta};
     const uint32_t hit_ms = (uint32_t)(clock_us / 1000U);
     App_NavigationPlan_OnLidarRays(forward_scanner, &near_hit, 1, hit_ms);
     App_NavigationPlan_OnLidarRays(forward_scanner, &near_hit, 1, hit_ms);
@@ -194,7 +199,7 @@ static void test_blocked_start(bool persistent)
         assert(g_navigation_state == NAV_STOPPED && reported_error == NAV_OBSTACLE);
         assert(g_navigation_replans == 3 && (unsigned)g_nav_path.count == path_count);
     } else {
-        assert(g_navigation_state == NAV_DONE && fabsf(robot.y - 1.2f) < 0.04f);
+        assert(g_navigation_state == NAV_DONE && fabsf(robot.y - 1.2f) <= goal_tolerance_m);
     }
 }
 
@@ -205,13 +210,22 @@ static void test_normal_cruise(bool introduce_obstacle)
     preview(13, 0.0f, 4.0f);
     peak_velocity = 0.0f;
     App_Navigation_OnRemoteStart(32, 1200);
+    const Ray hit = {.distance = 0.85f, .hit = 1};
+    if (introduce_obstacle) {
+        const uint32_t hit_ms = (uint32_t)(clock_us / 1000U);
+        App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+        App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+        step();
+        assert(g_navigation_state == NAV_RUNNING && mode_out == 1 && velocity > 0.0f);
+        assert(g_navigation_avoid_mode == 0U);
+        App_NavigationPlan_ClearLocalDynamic();
+    }
     for (unsigned i = 0; i < 120 && g_navigation_state == NAV_RUNNING && peak_velocity < 1.04f; ++i) {
         step();
     }
     assert(g_navigation_state == NAV_RUNNING && peak_velocity >= 1.04f);
 
     if (introduce_obstacle) {
-        const Ray hit = {.distance = 0.85f, .hit = 1};
         const uint32_t hit_ms = (uint32_t)(clock_us / 1000U);
         App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
         App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
@@ -225,7 +239,51 @@ static void test_normal_cruise(bool introduce_obstacle)
     }
 
     for (unsigned i = 0; i < 400 && g_navigation_state == NAV_RUNNING; ++i) step();
-    assert(g_navigation_state == NAV_DONE && mode_out == 2 && fabsf(robot.y - 4.0f) < 0.04f);
+    assert(g_navigation_state == NAV_DONE && mode_out == 2 && fabsf(robot.y - 4.0f) <= goal_tolerance_m);
+}
+
+static void test_goal_without_final_heading(void)
+{
+    robot = (Pose){.theta = 1.5707963f};
+    App_Navigation_Init();
+    preview(14, 0.07f, 0.0f);
+    assert(g_nav_path.count > 1);
+    App_Navigation_OnRemoteStart(33, 1300);
+    assert(g_navigation_state == NAV_RUNNING);
+
+    const Ray hit = {.angle = -1.5707963f, .distance = 0.18f, .hit = 1};
+    const uint32_t hit_ms = (uint32_t)(clock_us / 1000U);
+    App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+    App_NavigationPlan_OnLidarRays(robot, &hit, 1, hit_ms);
+    step();
+    assert(g_navigation_state == NAV_DONE && mode_out == 2 && angular == 0.0f);
+    assert(fabsf(robot.theta - 1.5707963f) < 1e-4f);
+}
+
+static void test_corridor_inflation(void)
+{
+    robot = (Pose){.x = 0.02f, .y = 0.02f};
+    App_Navigation_Init();
+    const unsigned center_y = BUILD_MAP_HEIGHT / 2U;
+    const unsigned center_x = BUILD_MAP_WIDTH / 2U;
+    for (unsigned y = 0; y < BUILD_MAP_HEIGHT; ++y) {
+        const bool wall = y == center_y - 4U || y == center_y + 4U;
+        for (unsigned x = 0; x < BUILD_MAP_WIDTH; ++x) {
+            Cell *cell = &g_build_map_cells[y * BUILD_MAP_WIDTH + x];
+            cell->observed = 1;
+            cell->log_odds = wall ? 3.0f : -1.0f;
+        }
+    }
+    preview(15, 1.02f, robot.y);
+    const uint8_t center = g_build_map_obstacles[center_y * BUILD_MAP_WIDTH + center_x];
+    const uint8_t near = g_build_map_obstacles[(center_y + 9U) * BUILD_MAP_WIDTH + center_x];
+    const uint8_t beyond = g_build_map_obstacles[(center_y + 10U) * BUILD_MAP_WIDTH + center_x];
+    assert(center > NAV_COST_FREE && center < NAV_COST_INSCRIBED);
+    assert(near > NAV_COST_FREE && near < NAV_COST_INSCRIBED && beyond == NAV_COST_FREE);
+
+    App_Navigation_OnRemoteStart(34, 1400);
+    for (unsigned i = 0; i < 600 && g_navigation_state == NAV_RUNNING; ++i) step();
+    assert(g_navigation_state == NAV_DONE && fabsf(robot.x - 1.02f) <= goal_tolerance_m);
 }
 
 int main(void)
@@ -239,7 +297,9 @@ int main(void)
         g_build_map_cells[i].observed = 1;
         g_build_map_cells[i].log_odds = -1;
     }
-    for (int y = 295; y <= 305; ++y) g_build_map_cells[y * BUILD_MAP_WIDTH + 311].log_odds = 3;
+    for (int y = BUILD_MAP_HEIGHT / 2 - 5; y <= BUILD_MAP_HEIGHT / 2 + 5; ++y) {
+        g_build_map_cells[y * BUILD_MAP_WIDTH + BUILD_MAP_WIDTH / 2 + 11].log_odds = 3;
+    }
     App_Navigation_Init();
     /* 无路径时按下 START 应被忽略并保持原状态。 */
     App_Navigation_OnRemoteStart(10, 50);
@@ -285,7 +345,7 @@ int main(void)
     if (g_navigation_state != NAV_DONE)
         fprintf(stderr, "Arrival: state=%d error=%d pose=(%f,%f,%f)\n", g_navigation_state,
                 g_navigation_error, robot.x, robot.y, robot.theta);
-    assert(g_navigation_state == NAV_DONE && mode_out == 2 && hypotf(robot.x - 0.9f, robot.y) < 0.04f);
+    assert(g_navigation_state == NAV_DONE && mode_out == 2 && hypotf(robot.x - 0.9f, robot.y) <= goal_tolerance_m);
 
     /* 处于 NAV_PREVIEW 且未收到上位机预览确认时，断开 USB 按下 START 也能直接发车。 */
     connected = true;
@@ -296,7 +356,7 @@ int main(void)
     App_Navigation_OnRemoteStart(25, 500);
     assert(g_navigation_state == NAV_RUNNING);
     for (unsigned i = 0; i < 4000 && g_navigation_state == NAV_RUNNING; ++i) step();
-    assert(g_navigation_state == NAV_DONE && mode_out == 2 && hypotf(robot.x - 0.9f, robot.y) < 0.04f);
+    assert(g_navigation_state == NAV_DONE && mode_out == 2 && hypotf(robot.x - 0.9f, robot.y) <= goal_tolerance_m);
     assert(peak_velocity > 0.25f);
     connected = true;
     preview(5, 1, 0);
@@ -304,7 +364,7 @@ int main(void)
     robot.y += 0.10f;
     App_Navigation_OnRemoteStart(6, 600);
     assert(g_navigation_state == NAV_STOPPED && reported_error == NAV_START_MOVED);
-    command(NAV_USB_PLAN, 6, 12.1f, 0, false);
+    command(NAV_USB_PLAN, 6, 7.1f, 0, false);
     for (unsigned i = 0; i < 30; ++i) step();
     assert(g_navigation_state == NAV_ERROR && reported_error == NAV_BOUNDARY && g_nav_path.count == 0);
     command(NAV_USB_MANUAL, 7, 0, 0, false);
@@ -346,5 +406,7 @@ int main(void)
     test_blocked_start(true);
     test_normal_cruise(false);
     test_normal_cruise(true);
+    test_goal_without_final_heading();
+    test_corridor_inflation();
     puts("NavFn goal, USB preview, remote motion and stop tests passed");
 }
