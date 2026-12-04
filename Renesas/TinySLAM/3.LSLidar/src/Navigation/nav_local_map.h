@@ -10,8 +10,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/** @brief 滚动局部窗口边长（100 格 × 0.04 m = 4.0 m × 4.0 m）。 */
-#define NAV_LOCAL_MAP_SIZE 100
+/** @brief 滚动局部窗口边长（128 格 × 0.04 m = 5.12 m）。 */
+#define NAV_LOCAL_MAP_SIZE 128
 
 /** @brief 滚动局部窗口总栅格数。 */
 #define NAV_LOCAL_MAP_CELLS (NAV_LOCAL_MAP_SIZE * NAV_LOCAL_MAP_SIZE)
@@ -61,9 +61,11 @@ typedef struct {
     bool has_origin;
     bool dyn_dirty;
     bool static_dirty;
+    bool has_lidar_update;      /**< 窗口已融合至少一条有效雷达射线。 */
     NavLocalStaticQueryFn static_query;
     void *static_ctx;
     uint32_t last_rebuild_ms;
+    uint32_t last_lidar_update_ms;
     int kernel_r;
     uint8_t kernel[(2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1) * (2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1)];
     uint8_t hit_conf[NAV_LOCAL_MAP_CELLS];
@@ -148,7 +150,7 @@ uint8_t NavLocalMap_GetDynamicCost(const NavLocalMap *lm, float x, float y);
  * @param[in] lm 局部地图实例。
  * @param[in] x 世界 X 坐标（m）。
  * @param[in] y 世界 Y 坐标（m）。
- * @param[out] in_window 是否落在局部 4 m × 4 m 窗口内，可为 NULL。
+ * @param[out] in_window 是否落在滚动局部窗口内，可为 NULL。
  * @return 窗口内返回融合代价；窗口外返回 NAV_COST_FREE 并置 in_window=false。
  */
 uint8_t NavLocalMap_GetFusedCost(const NavLocalMap *lm, float x, float y, bool *in_window);

@@ -84,13 +84,13 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(obstacle_boxes(mask, 2), [(0, 0, 4, 2)])
         self.assertEqual(obstacle_boxes(np.ones((300, 300), dtype=bool)), [(0, 0, 300, 300)])
 
-    def test_real_map_covers_fourteen_meters(self):
+    def test_real_map_covers_eighteen_meters(self):
         cfg = real_map_settings()
-        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 14.0)
-        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 14.0)
-        self.assertEqual((cfg['width'], cfg['height']), (350, 350))
+        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 18.0)
+        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 18.0)
+        self.assertEqual((cfg['width'], cfg['height']), (450, 450))
         self.assertEqual(cfg['resolution'], 0.04)
-        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-7.0, -7.0))
+        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-9.0, -9.0))
 
     def test_first_pose_centers_map_without_rotating_frame(self):
         origin = (3.0, -5.0)
@@ -127,15 +127,19 @@ class RealStreamTest(unittest.TestCase):
         RealMappingWindow.draw(window, (0, 0, math.pi / 2))
         np.testing.assert_array_equal(image, window.ax.images[0].get_array())
         self.assertEqual(tuple(window.map_image.get_extent()), (-12, 12, -12, 12))
-        self.assertEqual(window.ax.get_xlim(), (-7, 7))
-        self.assertEqual(window.ax.get_ylim(), (-7, 7))
+        self.assertEqual(window.ax.get_xlim(), (-9, 9))
+        self.assertEqual(window.ax.get_ylim(), (-9, 9))
         np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0], [0, 0.45]), atol=1e-8)
         window.map_span = 14.0
         window.cells = np.zeros((175, 175), dtype=np.uint8)
         RealMappingWindow.draw(window, (0, 0, 0))
         self.assertEqual(tuple(window.map_image.get_extent()), (-7, 7, -7, 7))
-        self.assertEqual(window.ax.get_xlim(), (-7, 7))
-        self.assertEqual(window.ax.get_ylim(), (-7, 7))
+        window.map_span = 18.0
+        window.cells = np.zeros((225, 225), dtype=np.uint8)
+        RealMappingWindow.draw(window, (0, 0, 0))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-9, 9, -9, 9))
+        self.assertEqual(window.ax.get_xlim(), (-9, 9))
+        self.assertEqual(window.ax.get_ylim(), (-9, 9))
 
     def test_snapshot_fragmented_and_reconnect(self):
         cells = np.zeros(10000, dtype=np.uint8)
@@ -174,22 +178,26 @@ class RealStreamTest(unittest.TestCase):
                 self.assertEqual(StreamParser().feed(legacy)[0][4], span)
         self.assertEqual(parser.bad, 0)
 
-    def test_v7_and_v8_snapshots_interleaved_with_navigation_path(self):
+    def test_snapshots_interleaved_with_navigation_path(self):
         def framed(payload):
             body = struct.pack('<H', len(payload)) + payload
             return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
 
         path = framed(b'P\x01\x2a\x00' + struct.pack('<H', 490) + struct.pack('<ff', 1.0, -2.0) * 490)
-        for version, size, span, wire_size in ((7, 125, 10.0, len(path)), (8, 175, 14.0, 7682)):
+        layouts = ((7, 125, 10.0, len(path)), (8, 175, 14.0, 7682),
+                   (9, 175, 14.0, 7702), (10, 225, 18.0, 12702))
+        for version, size, span, wire_size in layouts:
             with self.subTest(version=version):
-                # Both grids leave one cell in the last packed byte.
+                # The last byte contains one cell and three zero padding pairs.
                 cells = np.zeros(size * size, dtype=np.uint8)
                 cells[:4] = [0, 1, 2, 3]
                 cells[-1] = 2
                 groups = np.pad(cells, (0, 3)).reshape(-1, 4)
                 packed = (groups * np.array([1, 4, 16, 64], dtype=np.uint8)).sum(axis=1).astype(np.uint8)
                 payload = bytes((ord('M'), version)) + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
-                snapshot = framed(payload + packed.tobytes())
+                metadata = (7, 110_000, 2, 3)
+                trailer = struct.pack('<IQII', *metadata) if version >= 9 else b''
+                snapshot = framed(payload + packed.tobytes() + trailer)
                 self.assertEqual(len(snapshot), wire_size)
                 parser = StreamParser()
                 self.assertEqual(parser.feed(snapshot[:5]), [])
@@ -198,17 +206,19 @@ class RealStreamTest(unittest.TestCase):
                 self.assertEqual(row[3].shape, (size, size))
                 np.testing.assert_array_equal(row[3].ravel(), cells)
                 self.assertEqual(row[4], span)
+                if version >= 9:
+                    self.assertEqual(row[5], metadata)
                 self.assertEqual(decoded_path, ('path', 42, ((1.0, -2.0),) * 490))
                 self.assertEqual(parser.bad, 0)
 
-    def test_reader_logs_all_v9_snapshots_and_actual_loop_commit(self):
+    def test_reader_logs_all_v10_snapshots_and_actual_loop_commit(self):
         def framed(payload):
             body = struct.pack('<H', len(payload)) + payload
             return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
 
         def snapshot(snapshot_id, board_us, revision, first_cells):
-            header = b'M\x09' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
-            grid = bytes([first_cells]) + bytes(7656)
+            header = b'M\x0a' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
+            grid = bytes([first_cells]) + bytes(12656)
             return framed(header + grid + struct.pack('<IQII', snapshot_id, board_us, revision, 3))
 
         def diagnostic(kind, flags, event_id, board_us, revision, snapshot_id):

@@ -20,6 +20,8 @@
 #define TRACK_PERIOD_US 18000U /**< 50 Hz 高频跟踪周期（留 2 ms 裕量防止与 20 ms 主循环节拍抖动丢帧），单位为微秒。 */
 #define ODOM_STALE_US 150000U /**< 自动控制允许的最长里程计样本停更时间。 */
 #define TX_STALE_US 100000U /**< 底盘发送长时间未完成时进入制动恢复。 */
+#define LIDAR_SLOWDOWN_START_MS 90U /**< 雷达短时停更后开始平滑收紧巡航上限。 */
+#define LIDAR_STALE_MS 250U /**< 雷达停更达到此时间时必须降至保守巡航上限。 */
 #define CLEARANCE_STEP_M 0.02f /**< 视觉防撞测距的采样步长，单位为米。 */
 
 volatile NavigationState g_navigation_state;
@@ -449,15 +451,26 @@ static void follow(float dt, uint64_t now)
         return;
     }
     const float measured_v = motion.linear_mps;
+    const uint32_t now_ms = (uint32_t)(now / 1000ULL);
     if (g_nav_dynamic_avoid_enabled) {
-        App_NavigationPlan_SyncLocalMap(pose, (uint32_t)(now / 1000ULL), false);
+        App_NavigationPlan_SyncLocalMap(pose, now_ms, false);
     }
 
+    NavTrackerConfig active_cfg = tracker_cfg;
+    const uint32_t lidar_age_ms = (g_nav_dynamic_avoid_enabled && g_nav_local_map.has_lidar_update)
+                                      ? now_ms - g_nav_local_map.last_lidar_update_ms : LIDAR_STALE_MS;
+    if (lidar_age_ms >= LIDAR_STALE_MS) {
+        active_cfg.max_linear_vel_mps = fminf(active_cfg.max_linear_vel_mps, 0.65f);
+    } else if (lidar_age_ms > LIDAR_SLOWDOWN_START_MS) {
+        const float ratio = (float)(lidar_age_ms - LIDAR_SLOWDOWN_START_MS) /
+                            (float)(LIDAR_STALE_MS - LIDAR_SLOWDOWN_START_MS);
+        active_cfg.max_linear_vel_mps -= ratio * fmaxf(0.0f, active_cfg.max_linear_vel_mps - 0.65f);
+    }
     NavTracker next_tracker = tracker;
     unsigned next_target = target;
     NavTrackOutput out;
     NavTracker_Step(&next_tracker, &g_nav_path, &g_nav_profile, pose, measured_v, dt, &next_target,
-                    check_nav_segment, NULL, &tracker_cfg, &out);
+                    check_nav_segment, NULL, &active_cfg, &out);
 
     /* 每周期推进一次避障状态，跟踪器的防撞结果参与同一次决策。 */
     if (g_nav_dynamic_avoid_enabled && out.status != NAV_TRACK_GOAL_REACHED &&

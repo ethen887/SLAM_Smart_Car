@@ -190,7 +190,7 @@ static inline unsigned encode_snapshot_val(uint8_t obstacle, bool observed)
     return observed ? 1U : 0U;
 }
 
-/* Authoritative binary snapshot (v9 appends diagnostic metadata to the v8 grid).
+/* Authoritative binary snapshot (v10: 225x225 grid and v9 diagnostic metadata).
  * 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
 void App_BuildMap_PublishSnapshot(void)
 {
@@ -268,7 +268,7 @@ void App_BuildMap_PublishSnapshot(void)
     }
 
     /* Pass 3: 从片内 SRAM 打包压缩，不再重复跨总线读取片外 SDRAM。 */
-    packet[4] = 'M'; packet[5] = 9;
+    packet[4] = 'M'; packet[5] = 10;
     memcpy(packet + 6, &g_build_map_frames, 4);
     memcpy(packet + 10, &last_map_pose.x, 4);
     memcpy(packet + 14, &last_map_pose.y, 4);

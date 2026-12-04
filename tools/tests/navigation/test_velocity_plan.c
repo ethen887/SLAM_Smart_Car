@@ -115,7 +115,7 @@ static void test_velocity_profile_constraints(void)
         assert(v1 * v1 - v0 * v0 <= 2.0f * vcfg.max_accel_mps2 * ds + 1e-3f);
         assert(v0 * v0 - v1 * v1 <= 2.0f * vcfg.max_decel_mps2 * ds + 1e-3f);
     }
-    assert(peak > 0.64f && peak <= NAV_DEFAULT_CRUISE_LINEAR_MPS);
+    assert(fabsf(peak - NAV_CHASSIS_MAX_LINEAR_MPS) < 1e-4f);
 
     // 2. 90 度急弯 + 贴障降速验证
     NavPath corner = make_l_turn_path();
@@ -126,7 +126,7 @@ static void test_velocity_profile_constraints(void)
     for (int i = 35; i <= 65; ++i) {
         if (prof.v_limit[i] < apex_min) apex_min = prof.v_limit[i];
     }
-    assert(apex_min < 0.35f);
+    assert(apex_min < vcfg.max_linear_vel_mps - 0.15f);
     assert(prof.v_limit[25] > apex_min + 0.08f);
     assert(prof.v_limit[prof.count - 1] == 0.0f);
 }
@@ -191,7 +191,7 @@ static void test_tracker_50hz_and_obstacle_stop(void)
         NavTrackOutput out;
         NavTracker_Step(&tracker, &path, &prof, robot, tracker.last_v, 0.02f, &target,
                         check_test_obstacle, &obs, &tcfg, &out);
-        assert(fabsf(out.v) <= 1.05f && fabsf(out.w) <= 2.00f);
+        assert(fabsf(out.v) <= 1.05f && fabsf(out.w) <= NAV_CHASSIS_MAX_ANGULAR_RPS);
         assert(fabsf(out.v) + 0.5f * tcfg.wheel_track_m * fabsf(out.w) <= tcfg.max_wheel_linear_mps + 1e-3f);
         if (out.v > max_v) max_v = out.v;
         if (out.status == NAV_TRACK_GOAL_REACHED) {
@@ -214,16 +214,31 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     tracker.last_v = 0.95f;
     robot = (Pose){0.90f, 0.0f, 0.0f};
     target = 22U;
-    obs = (TestObstacle){.has_blocker = true, .bx = 1.65f, .by = 0.0f, .radius = 0.10f};
+    obs = (TestObstacle){.has_blocker = true, .bx = 1.50f, .by = 0.0f, .radius = 0.10f};
     NavTrackOutput stop_out;
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.95f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f && stop_out.w == 0.0f);
 
+    // 全速时必须检查小于停车距离的检查范围，防止盲区越界。
+    tracker.last_v = NAV_CHASSIS_MAX_LINEAR_MPS;
+    target = 22U;
+    obs.bx = robot.x + 1.75f;
+    NavTracker_Step(&tracker, &straight, &prof, robot, tracker.last_v, 0.02f, &target,
+                    check_test_obstacle, &obs, &tcfg, &stop_out);
+    assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
+
+    tcfg.max_collision_check_m = 1.50f;
+    target = 22U;
+    NavTracker_Step(&tracker, &straight, &prof, robot, NAV_CHASSIS_MAX_LINEAR_MPS, 0.02f, &target,
+                    check_test_obstacle, NULL, &tcfg, &stop_out);
+    assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
+    tcfg.max_collision_check_m = NAV_BRAKE_LOOKAHEAD_M;
+
     tracker.last_v = 0.30f;
     tcfg.max_linear_vel_mps = 0.95f;
     target = 22U;
-    obs.bx = 1.88f;
+    obs.bx = 1.38f;
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.80f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
@@ -240,12 +255,12 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     NavTracker_Reset(&tracker);
     target = 0U;
     robot = (Pose){0};
-    obs = (TestObstacle){.has_blocker = true, .bx = 0.23f, .radius = 0.10f};
+    obs = (TestObstacle){.has_blocker = true, .bx = 0.18f, .radius = 0.10f};
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.0f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
 
-    obs.bx = 0.27f;
+    obs.bx = 0.29f;
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.0f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &slow_out);
     assert(slow_out.status == NAV_TRACK_DRIVE && slow_out.v >= NAV_DEFAULT_PASSAGE_LINEAR_MPS - 1e-4f);
@@ -256,6 +271,26 @@ static NavTrackClearance check_side_wall(float x0, float y0, float x1, float y1,
     (void)x0; (void)x1; (void)ctx;
     if (y0 <= -0.22f || y1 <= -0.22f) return NAV_TRACK_HIT_OBSTACLE;
     return NAV_TRACK_CLEAR;
+}
+
+static void test_high_speed_cross_track_correction(void)
+{
+    const NavPath path = make_straight_path(6.0f, 150);
+    NavVelocityProfile profile;
+    assert(NavVelocityProfile_Build(&path, NULL, NULL, &profile));
+    NavTrackerConfig cfg;
+    NavTracker_DefaultConfig(&cfg);
+    NavTracker tracker = {.last_v = NAV_CHASSIS_MAX_LINEAR_MPS};
+    const Pose pose = {1.5f, 0.08f, 0.0f};
+    unsigned target = 36U;
+    NavTrackOutput out;
+    const float measured_v = tracker.last_v;
+    NavTracker_Step(&tracker, &path, &profile, pose, measured_v, 0.02f, &target,
+                    check_test_obstacle, NULL, &cfg, &out);
+    assert(out.status == NAV_TRACK_DRIVE && out.w < 0.0f && out.v < measured_v);
+    assert(measured_v - out.v <= cfg.max_decel_mps2 * 0.02f + 1e-4f);
+    assert(fabsf(out.w) * measured_v <= cfg.max_lateral_accel_mps2);
+    assert(out.v + 0.5f * cfg.wheel_track_m * fabsf(out.w) <= cfg.max_wheel_linear_mps + 1e-4f);
 }
 
 static void test_tracker_rotate_exit_near_wall(void)
@@ -303,6 +338,7 @@ int main(void)
     test_velocity_profile_constraints();
     test_clearance_cap_on_curved_passage();
     test_tracker_50hz_and_obstacle_stop();
+    test_high_speed_cross_track_correction();
     test_tracker_rotate_exit_near_wall();
     puts("Velocity planning, smoothing and 50Hz RPP tracking tests passed");
     return 0;

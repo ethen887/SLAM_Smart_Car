@@ -10,7 +10,7 @@
 
 extern NavVelocityProfile g_nav_profile;        /**< 最近一次规划生成的前/后向速度曲线。 */
 extern NavVelocityProfileConfig g_nav_vel_config; /**< 车载竞速速度规划参数（可调参）。 */
-extern NavLocalMap g_nav_local_map;             /**< 4 m × 4 m 滚动局部动态代价图。 */
+extern NavLocalMap g_nav_local_map;             /**< 滚动局部动态代价图。 */
 extern NavLocalMapConfig g_nav_local_map_cfg;   /**< 局部动态障碍层参数（可调参）。 */
 extern bool g_nav_dynamic_avoid_enabled;        /**< 动态避障总开关（关闭可做 A/B 对比）。 */
 

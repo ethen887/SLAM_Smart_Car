@@ -16,14 +16,14 @@ void NavVelocityProfile_DefaultConfig(NavVelocityProfileConfig *cfg)
     if (!cfg) return;
     cfg->max_linear_vel_mps = NAV_DEFAULT_CRUISE_LINEAR_MPS;
     cfg->min_linear_vel_mps = NAV_DEFAULT_PASSAGE_LINEAR_MPS;
-    cfg->max_angular_vel_rps = 2.00f;
+    cfg->max_angular_vel_rps = NAV_CHASSIS_MAX_ANGULAR_RPS;
     cfg->wheel_track_m = 0.15f;
     cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
-    cfg->max_accel_mps2 = 0.65f;
-    cfg->max_decel_mps2 = 0.55f;
-    cfg->max_lateral_accel_mps2 = 0.35f;
-    cfg->cost_slowdown_gain = 0.45f;
-    cfg->cost_slowdown_start = 32U;
+    cfg->max_accel_mps2 = NAV_DEFAULT_ACCEL_MPS2;
+    cfg->max_decel_mps2 = NAV_DEFAULT_DECEL_MPS2;
+    cfg->max_lateral_accel_mps2 = NAV_DEFAULT_LATERAL_ACCEL_MPS2;
+    cfg->cost_slowdown_gain = 0.50f; /* 高代价路段限速约 0.53 m/s。 */
+    cfg->cost_slowdown_start = 100U;
     cfg->end_vel_mps = 0.0f;
 }
 

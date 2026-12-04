@@ -7,14 +7,18 @@
 
 #include "nav_costmap.h"
 
-/* STM32 接收的线速度上限，也是轮半径为 0.03 m 时的单轮线速度上限（35 rad/s）。 */
+/* STM32 接收的线速度与角速度上限，对应轮半径 0.03 m 时的单轮极速（35 rad/s）。 */
 #define NAV_CHASSIS_MAX_LINEAR_MPS 1.05f
-#define NAV_DEFAULT_CRUISE_LINEAR_MPS 0.65f /**< 实车制动距离标定前的自动导航巡航上限。 */
-#define NAV_DEFAULT_PASSAGE_LINEAR_MPS 0.14f /**< 沿用局部避障低速档作为可通行路段的起步目标。 */
+#define NAV_CHASSIS_MAX_ANGULAR_RPS 4.50f
+#define NAV_DEFAULT_CRUISE_LINEAR_MPS NAV_CHASSIS_MAX_LINEAR_MPS /**< 开阔直道的自动导航巡航上限。 */
+#define NAV_DEFAULT_PASSAGE_LINEAR_MPS 0.18f /**< 可通行路段及局部绕行的低速起步参考。 */
+#define NAV_DEFAULT_ACCEL_MPS2 1.90f /**< 常规导航加速度上限。 */
+#define NAV_DEFAULT_DECEL_MPS2 0.55f /**< 路径速度曲线采用的减速度。 */
+#define NAV_DEFAULT_LATERAL_ACCEL_MPS2 0.45f /**< 常规过弯的向心加速度上限。 */
 #define NAV_BRAKE_DECEL_MPS2 0.40f  /**< 实车标定前，估算停车距离采用的减速度。 */
 #define NAV_BRAKE_REACTION_S 0.22f  /**< 感知与驱动延迟的预留时间。 */
 #define NAV_BRAKE_MARGIN_M 0.10f    /**< 停稳后车体足迹与障碍之间的距离预留。 */
-#define NAV_BRAKE_LOOKAHEAD_M 1.50f /**< 圆弧停车检查的最大范围。 */
+#define NAV_BRAKE_LOOKAHEAD_M 2.05f /**< 覆盖高速制动距离与预减速区间的检查范围。 */
 #include "nav_path.h"
 #include <stdbool.h>
 #include <stdint.h>

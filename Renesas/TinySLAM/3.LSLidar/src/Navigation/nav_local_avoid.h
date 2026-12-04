@@ -80,6 +80,9 @@ typedef struct {
     float stuck_timer_s;
     float replan_cooldown_timer_s;
     float best_progress_s;
+    Pose detour_origin;             /**< 绕行起点及该处原路线航向。 */
+    float best_lateral_progress_m;  /**< 已计入进展的最大绕行横向位移。 */
+    bool detour_origin_valid;
     uint8_t replan_attempts;
     NavAvoidPoint trail[NAV_AVOID_TRAIL_MAX];
     uint16_t trail_count;
@@ -137,7 +140,7 @@ void NavLocalAvoid_RecordSafePose(NavLocalAvoid *avoid, Pose pose);
  * @param[in] last_w 上一周期正向前行角速度（rad/s）。
  * @param[in] measured_v 里程计测得的有符号车体线速度（m/s）。
  * @param[in] dt 控制周期（s）。
- * @param[in] tracker_blocked 本周期纯跟踪圆弧检查是否已经触障。
+ * @param[in] tracker_blocked 本周期全局跟踪圆弧是否受阻，绕行时仅用于判断能否交还控制。
  * @param[in,out] io_target 路径点游标（在绕行推进期间保持单调前移）。
  * @param[in] fused_cost_fn 静态和实时观测的融合代价查询回调。
  * @param[in] fused_ctx 融合回调上下文。

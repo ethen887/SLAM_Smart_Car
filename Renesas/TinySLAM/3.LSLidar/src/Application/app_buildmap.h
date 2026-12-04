@@ -9,12 +9,12 @@
 #include "link_stm32.h"
 #include "slam_engine.h"
 
-#define BUILD_MAP_WIDTH 350
-#define BUILD_MAP_HEIGHT 350
+#define BUILD_MAP_WIDTH 450
+#define BUILD_MAP_HEIGHT 450
 #define BUILD_MAP_CELLS (BUILD_MAP_WIDTH * BUILD_MAP_HEIGHT)
 #define BUILD_MAP_RESOLUTION 0.04f
-#define BUILD_MAP_ORIGIN_X (-7.0f)
-#define BUILD_MAP_ORIGIN_Y (-7.0f)
+#define BUILD_MAP_ORIGIN_X (-9.0f)
+#define BUILD_MAP_ORIGIN_Y (-9.0f)
 #define BUILD_MAP_SNAPSHOT_STEP 2
 #define BUILD_MAP_SNAPSHOT_WIDTH (BUILD_MAP_WIDTH / BUILD_MAP_SNAPSHOT_STEP)
 #define BUILD_MAP_SNAPSHOT_HEIGHT (BUILD_MAP_HEIGHT / BUILD_MAP_SNAPSHOT_STEP)
@@ -41,7 +41,7 @@ extern float g_lidar_angle_sign;
 /** @brief 初始化真实数据建图模块与 SDRAM SLAM 工作区。 */
 void App_BuildMap_Init(void);
 
-/** @brief 经 USB 发送当前前台闭运算障碍快照及诊断元数据（版本 9）。 */
+/** @brief 经 USB 发送当前前台闭运算障碍快照及诊断元数据（版本 10）。 */
 void App_BuildMap_PublishSnapshot(void);
 
 /**

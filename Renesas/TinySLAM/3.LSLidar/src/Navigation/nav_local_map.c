@@ -19,7 +19,7 @@ void NavLocalMap_DefaultConfig(NavLocalMapConfig *cfg)
     if (!cfg) return;
     cfg->resolution = 0.04f;
     cfg->min_range_m = 0.14f;
-    cfg->max_range_m = 2.00f;
+    cfg->max_range_m = 2.30f;
     cfg->inscribed_radius_m = NAV_BODY_RADIUS_M;
     cfg->inflation_radius_m = NAV_BODY_RADIUS_M + NAV_OBSTACLE_MARGIN_M;
     cfg->cost_scaling_factor = 10.0f;
@@ -195,6 +195,7 @@ void NavLocalMap_Reset(NavLocalMap *lm)
 void NavLocalMap_ClearDynamic(NavLocalMap *lm)
 {
     if (!lm || !lm->initialized) return;
+    lm->has_lidar_update = false;
     memset(lm->hit_conf, 0, sizeof(lm->hit_conf));
     memset(lm->last_hit_ms, 0, sizeof(lm->last_hit_ms));
     memset(lm->clear_count, 0, sizeof(lm->clear_count));
@@ -336,6 +337,8 @@ void NavLocalMap_UpdateRays(NavLocalMap *lm, Pose pose, const Ray *rays, int cou
         const float dist = rays[i].distance;
         const float ang = rays[i].angle;
         if (!isfinite(dist) || !isfinite(ang) || dist < lm->cfg.min_range_m) continue;
+        lm->has_lidar_update = true;
+        lm->last_lidar_update_ms = now_ms;
 
         const float world_a = pose.theta + ang;
         const float ca = cosf(world_a);

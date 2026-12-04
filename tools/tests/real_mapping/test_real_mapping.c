@@ -166,9 +166,9 @@ int main(void)
     App_BuildMap_SetSlamEnabled(false);
     Pose robot = {9, 9, 9};
     assert(!App_BuildMap_GetRobotPose(&robot) && robot.x == 9);
-    assert(g_build_map.c.width == 350 && g_build_map.c.height == 350);
+    assert(g_build_map.c.width == 450 && g_build_map.c.height == 450);
     assert(g_build_map.c.resolution > 0.0399f && g_build_map.c.resolution < 0.0401f);
-    assert(g_build_map.c.origin_x == -7.0f && g_build_map.c.origin_y == -7.0f);
+    assert(g_build_map.c.origin_x == -9.0f && g_build_map.c.origin_y == -9.0f);
     App_BuildMap_OnPoints(&point, 1, NULL);
     assert(g_build_map_skipped_no_pose == 1 && g_build_map_frames == 0);
     g_robot_pose_valid = true;
@@ -178,8 +178,12 @@ int main(void)
     assert(g_build_map_cells[hit_index].observed);
     assert(g_build_map_cells[hit_index].log_odds > 0);
     assert(g_build_map_cells[center_row + center_x + 6U].log_odds < 0);
-    /* A return past +7 m clears the ray up to the boundary without fabricating a wall. */
-    const OnePointDef outside = {0, 8000};
+    /* A hit in the expanded band is recorded as occupied at the original resolution. */
+    const OnePointDef far_hit = {0, 8020};
+    App_BuildMap_OnPoints(&far_hit, 1, &pose);
+    assert(g_build_map_cells[center_row + center_x + 200U].log_odds > 0.0f);
+    /* A return past +9 m clears the ray up to the boundary without fabricating a wall. */
+    const OnePointDef outside = {0, 10000};
     App_BuildMap_OnPoints(&outside, 1, &pose);
     const Cell edge = g_build_map_cells[center_row + BUILD_MAP_WIDTH - 1U];
     assert(edge.observed && edge.log_odds < 0);
@@ -203,7 +207,7 @@ int main(void)
     g_build_map_cells[BUILD_MAP_CELLS - 1U].observed = 1;
     g_build_map_cells[BUILD_MAP_CELLS - 1U].log_odds = -1;
     App_BuildMap_PublishSnapshot();
-    assert(snapshot_size == 7702 && snapshot[4] == 'M' && snapshot[5] == 9);
+    assert(snapshot_size == 12702 && snapshot[4] == 'M' && snapshot[5] == 10);
     const uint8_t *metadata = snapshot + snapshot_size - 22U;
     assert(metadata[-1] == 1U); /* Last cell followed by three zero padding pairs. */
     uint32_t snapshot_id, revision, dropped;

@@ -10,7 +10,7 @@
 #include <stddef.h>
 
 #define NAV_BODY_RADIUS_M 0.15f
-#define NAV_OBSTACLE_MARGIN_M 0.05f
+#define NAV_OBSTACLE_MARGIN_M 0.01f /**< 车体足迹以外的额外代价膨胀。 */
 
 /** @brief 与 Nav2 Costmap2D 一致的栅格代价值。 */
 enum {

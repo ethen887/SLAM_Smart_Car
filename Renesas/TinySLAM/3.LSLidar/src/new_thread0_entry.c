@@ -68,7 +68,7 @@ void new_thread0_entry(void *pvParameters)
     (void)pvParameters;
 
     /* 片外 SDRAM 必须在第一次访问 0x68000000 之前初始化：
-     * 栅格地图（1.08 MB）就放在那里，App_BuildMap_Init() 会立刻 memset 整块空间。
+     * 栅格地图缓冲区就放在那里，App_BuildMap_Init() 会初始化地图与工作区。
      * 自检不通就停在这里，避免后续对 0x68000000 的写入出错。 */
     if (!sdram_init()) {
         for (;;) {

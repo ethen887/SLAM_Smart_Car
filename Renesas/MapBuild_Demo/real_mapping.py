@@ -16,19 +16,22 @@ from matplotlib.collections import PatchCollection
 import numpy as np
 from simulation import Grid, defaults
 
-MAP_VIEW_LIMITS = (-7, 7)
-BOARD_MAP_SPAN = 14.0
-BOARD_SNAPSHOT_SIZE = 175
+BOARD_MAP_SPAN = 18.0
+MAP_VIEW_LIMITS = (-BOARD_MAP_SPAN / 2, BOARD_MAP_SPAN / 2)
+BOARD_MAP_RESOLUTION = 0.04
+BOARD_SNAPSHOT_SIZE = 225
+SLAM_DIAGNOSTIC = struct.Struct('<2sBBIQIII8f')
+SNAPSHOT_DIAGNOSTIC = struct.Struct('<IQII')
+BOARD_SNAPSHOT_PAYLOAD = 19 + (BOARD_SNAPSHOT_SIZE**2 + 3) // 4 + SNAPSHOT_DIAGNOSTIC.size
 # Snapshot payload length -> (grid width, span in meters by protocol version).
 SNAPSHOT_LAYOUTS = {
     2519: (100, {3: 6.0}),
     22519: (300, {4: 6.0, 5: 12.0, 6: 24.0}),
     3926: (125, {7: 10.0}),
-    7676: (BOARD_SNAPSHOT_SIZE, {8: BOARD_MAP_SPAN}),
-    7696: (BOARD_SNAPSHOT_SIZE, {9: BOARD_MAP_SPAN}),
+    7676: (175, {8: 14.0}),
+    7696: (175, {9: 14.0}),
+    BOARD_SNAPSHOT_PAYLOAD: (BOARD_SNAPSHOT_SIZE, {10: BOARD_MAP_SPAN}),
 }
-SLAM_DIAGNOSTIC = struct.Struct('<2sBBIQIII8f')
-SNAPSHOT_DIAGNOSTIC = struct.Struct('<IQII')
 
 
 def _crc_entry(value):
@@ -58,8 +61,9 @@ def relative_pose(pose, origin):
 
 def real_map_settings():
     settings = defaults()['map']
-    settings.update(width=350, height=350, resolution=0.04,
-                    origin_x=-BOARD_MAP_SPAN/2, origin_y=-BOARD_MAP_SPAN/2)
+    size = round(BOARD_MAP_SPAN / BOARD_MAP_RESOLUTION)
+    settings.update(width=size, height=size, resolution=BOARD_MAP_RESOLUTION,
+                    origin_x=MAP_VIEW_LIMITS[0], origin_y=MAP_VIEW_LIMITS[0])
     return settings
 
 
@@ -181,7 +185,7 @@ class StreamParser:
                 unpacked = (packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3
                 cells = unpacked.ravel()[:size * size].reshape(size, size)
                 snapshot = ('map', seq, (x, y, yaw) if frame[22] else None, cells, spans[frame[5]])
-                if frame[5] == 9:
+                if frame[5] >= 9:
                     metadata = SNAPSHOT_DIAGNOSTIC.unpack_from(frame, 23 + packed.size)
                     snapshot += (metadata,)
                 result.append(snapshot)

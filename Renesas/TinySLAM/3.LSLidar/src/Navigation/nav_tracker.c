@@ -9,22 +9,22 @@
 void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
 {
     if (!cfg) return;
-    cfg->lookahead_time_s = 0.55f;
-    cfg->min_lookahead_m = 0.14f;
-    cfg->max_lookahead_m = 0.36f;
+    cfg->lookahead_time_s = 0.45f;
+    cfg->min_lookahead_m = 0.16f;
+    cfg->max_lookahead_m = 0.50f;
     cfg->max_linear_vel_mps = NAV_DEFAULT_CRUISE_LINEAR_MPS;
     cfg->min_passage_vel_mps = NAV_DEFAULT_PASSAGE_LINEAR_MPS;
-    cfg->min_approach_vel_mps = 0.06f;
-    cfg->max_angular_vel_rps = 2.00f;
+    cfg->min_approach_vel_mps = 0.08f;
+    cfg->max_angular_vel_rps = NAV_CHASSIS_MAX_ANGULAR_RPS;
     cfg->wheel_track_m = 0.15f;
     cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
-    cfg->max_accel_mps2 = 0.65f;
-    cfg->max_decel_mps2 = 0.55f;
-    cfg->max_angular_accel_rps2 = 4.0f;
-    cfg->max_lateral_accel_mps2 = 0.35f;
-    cfg->rotate_enter_rad = 0.95f;
-    cfg->rotate_exit_rad = 0.18f;
-    cfg->rotate_angular_vel_rps = 1.50f;
+    cfg->max_accel_mps2 = NAV_DEFAULT_ACCEL_MPS2;
+    cfg->max_decel_mps2 = NAV_DEFAULT_DECEL_MPS2;
+    cfg->max_angular_accel_rps2 = 12.0f;
+    cfg->max_lateral_accel_mps2 = NAV_DEFAULT_LATERAL_ACCEL_MPS2;
+    cfg->rotate_enter_rad = 1.15f;
+    cfg->rotate_exit_rad = 0.22f;
+    cfg->rotate_angular_vel_rps = 3.50f;
     cfg->goal_tolerance_m = 0.08f;
     cfg->safety_margin_m = NAV_BRAKE_MARGIN_M;
     cfg->reaction_time_s = NAV_BRAKE_REACTION_S;
@@ -136,8 +136,9 @@ static float compute_rotate_w(float angle_err, float last_w, float dt,
                               const NavTrackerConfig *cfg)
 {
     const float sign = (angle_err >= 0.0f) ? 1.0f : -1.0f;
-    const float stop_cap = sqrtf(2.0f * 1.5f * fabsf(angle_err));
-    float w_raw = sign * fminf(cfg->rotate_angular_vel_rps, fmaxf(0.20f, stop_cap));
+    const float rot_decel = fmaxf(1.5f, 0.5f * cfg->max_angular_accel_rps2);
+    const float stop_cap = sqrtf(2.0f * rot_decel * fabsf(angle_err));
+    float w_raw = sign * fminf(cfg->rotate_angular_vel_rps, fmaxf(0.35f, stop_cap));
     w_raw = clampf(w_raw, -cfg->max_angular_vel_rps, cfg->max_angular_vel_rps);
     const float dw = cfg->max_angular_accel_rps2 * dt;
     return clampf(w_raw, last_w - dw, last_w + dw);
@@ -155,6 +156,7 @@ static NavTrackStatus regulate_arc_clearance(Pose pose, float previous_v, float 
     const float reaction_dist = cfg->safety_margin_m + cfg->reaction_time_s * speed;
     const float braking_factor = 2.0f * fminf(cfg->braking_decel_mps2, cfg->max_decel_mps2);
     const float stop_dist = speed * speed / braking_factor + reaction_dist;
+    if (stop_dist > cfg->max_collision_check_m) return NAV_TRACK_BLOCKED;
     const float preview_dist = fminf(0.40f * speed, 0.30f);
     const float d_total = fminf(cfg->max_collision_check_m,
                                 fmaxf(stop_dist, fminf(stop_dist + preview_dist, dist_limit)));
@@ -283,33 +285,31 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     float v_out = 0.0f;
     float w_out = 0.0f;
     float passage_floor = 0.0f;
+    const float half_track = 0.5f * local_cfg.wheel_track_m;
     if (tracker->rotating_to_path) {
         v_out = fmaxf(0.0f, tracker->last_v - local_cfg.max_decel_mps2 * dt);
         w_out = compute_rotate_w(alpha, tracker->last_w, dt, &local_cfg);
     } else {
         const float kappa_pp = (d2 > 1e-4f) ? (2.0f * yr / d2) : 0.0f;
         const float ak = fabsf(kappa_pp);
-        const float half_track = 0.5f * local_cfg.wheel_track_m;
-
-        float motion_cap = local_cfg.max_linear_vel_mps;
+        float target_cap = local_cfg.max_linear_vel_mps;
         if (ak > 1e-4f) {
-            motion_cap = fminf(motion_cap, sqrtf(local_cfg.max_lateral_accel_mps2 / ak));
-            motion_cap = fminf(motion_cap, local_cfg.max_angular_vel_rps / ak);
-            motion_cap = fminf(motion_cap, local_cfg.max_wheel_linear_mps / (1.0f + half_track * ak));
+            target_cap = fminf(target_cap, sqrtf(local_cfg.max_lateral_accel_mps2 / ak));
+            target_cap = fminf(target_cap, local_cfg.max_angular_vel_rps / ak);
+            target_cap = fminf(target_cap, local_cfg.max_wheel_linear_mps / (1.0f + half_track * ak));
         }
-        float v_cmd = fminf(v_prof, motion_cap);
+        float v_cmd = fminf(v_prof, target_cap);
         const float preferred_floor = remaining_s > 0.25f ? local_cfg.min_passage_vel_mps
                                                         : local_cfg.min_approach_vel_mps;
         passage_floor = fminf(preferred_floor, v_cmd);
-        if (fabsf(alpha) > 0.20f) {
-            v_cmd = fmaxf(passage_floor, v_cmd * fmaxf(0.35f, cosf(alpha)));
+        if (fabsf(alpha) > 0.35f) {
+            v_cmd = fmaxf(passage_floor, v_cmd * fmaxf(0.50f, cosf(alpha)));
         }
 
-        // 动态窗口加减速度限幅，起步越过低速静摩擦死区并防打滑丢定位
+        /* 曲率限速作为减速目标，线速度按加减速斜率逼近。 */
         const float v_min_step = tracker->last_v - local_cfg.max_decel_mps2 * dt;
         const float v_max_step = fmaxf(tracker->last_v + local_cfg.max_accel_mps2 * dt, passage_floor);
         v_out = clampf(v_cmd, v_min_step, v_max_step);
-        v_out = clampf(v_out, 0.0f, motion_cap);
 
         float w_raw = clampf(v_out * kappa_pp,
                              -local_cfg.max_angular_vel_rps,
@@ -319,20 +319,36 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
         const float dw_base = local_cfg.max_angular_accel_rps2 * dt;
         const float dw = reducing_spin ? (2.5f * dw_base) : dw_base;
         w_out = clampf(w_raw, tracker->last_w - dw, tracker->last_w + dw);
-
-        // 单轮极限线速度兜底
-        const float wheel_max_req = v_out + half_track * fabsf(w_out);
-        if (wheel_max_req > local_cfg.max_wheel_linear_mps && wheel_max_req > 1e-5f) {
-            const float scale = local_cfg.max_wheel_linear_mps / wheel_max_req;
-            v_out *= scale;
-            w_out *= scale;
-        }
     }
+
+    /* 用实际速度和外轮余量约束本周期角速度，再检查最终指令的停车圆弧。 */
+    v_out = clampf(v_out, 0.0f, fminf(local_cfg.max_linear_vel_mps, local_cfg.max_wheel_linear_mps));
+    float angular_cap = local_cfg.max_angular_vel_rps;
+    const float lateral_speed = fmaxf(v_out, fabsf(measured_v));
+    if (lateral_speed > 0.01f) {
+        angular_cap = fminf(angular_cap, local_cfg.max_lateral_accel_mps2 / lateral_speed);
+    }
+    if (half_track > 1e-5f) {
+        angular_cap = fminf(angular_cap, (local_cfg.max_wheel_linear_mps - v_out) / half_track);
+    }
+    w_out = clampf(w_out, -angular_cap, angular_cap);
 
     // 5. 随制动距离自适应延伸的圆弧碰撞检查
     const NavTrackStatus clr = regulate_arc_clearance(
         pose, tracker->last_v, measured_v, remaining_s + 0.02f, passage_floor, &local_cfg,
         check_segment, check_ctx, &v_out, &w_out);
+    if (clr == NAV_TRACK_BLOCKED && tracker->last_v <= 0.02f && fabsf(measured_v) <= 0.04f &&
+        fabsf(alpha) > local_cfg.rotate_exit_rad && check_segment &&
+        check_segment(pose.x, pose.y, pose.x, pose.y, check_ctx) == NAV_TRACK_CLEAR) {
+        /* 停稳后若前进圆弧受阻，先在安全足迹内转向路径，再重新检查前进。 */
+        tracker->rotating_to_path = true;
+        tracker->last_v = 0.0f;
+        tracker->last_w = compute_rotate_w(alpha, tracker->last_w, dt, &local_cfg);
+        out->status = NAV_TRACK_DRIVE;
+        out->v = 0.0f;
+        out->w = tracker->last_w;
+        return;
+    }
     if (clr != NAV_TRACK_DRIVE) {
         NavTracker_Reset(tracker);
         out->status = clr;
