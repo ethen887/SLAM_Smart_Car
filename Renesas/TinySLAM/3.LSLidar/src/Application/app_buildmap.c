@@ -82,6 +82,9 @@ static uint8_t snap_scratch[BUILD_MAP_SNAPSHOT_CELLS];
 static uint8_t snap_seen_bits[(BUILD_MAP_SNAPSHOT_CELLS + 7U) / 8U];
 
 static Pose last_map_pose;
+static uint32_t map_revision;
+static uint64_t map_swap_us;
+static uint32_t diagnostic_event_id, diagnostic_dropped;
 static bool have_map_pose;
 static bool have_map_anchor;
 static float map_anchor_x, map_anchor_y;
@@ -104,6 +107,57 @@ static bool map_ready;
 static bool slam_enabled = true;
 static AppBuildMapRayObserver ray_observer;
 static void *ray_observer_ctx;
+
+static void record_map_swap(void)
+{
+    map_swap_us = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
+    map_revision++;
+}
+
+static bool send_map_packet(uint8_t *packet, unsigned payload_size)
+{
+    static const uint16_t crc_table[16] = {
+        0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401,
+        0xa001, 0x6c00, 0x7800, 0xb401, 0x5000, 0x9c01, 0x8801, 0x4400
+    };
+    packet[0] = 0xa5; packet[1] = 0x5a;
+    packet[2] = (uint8_t)payload_size; packet[3] = (uint8_t)(payload_size >> 8);
+    uint16_t crc = 0xffffU;
+    for (unsigned i = 2; i < 4U + payload_size; ++i) {
+        crc ^= packet[i];
+        crc = (uint16_t)((crc >> 4) ^ crc_table[crc & 15U]);
+        crc = (uint16_t)((crc >> 4) ^ crc_table[crc & 15U]);
+    }
+    packet[4 + payload_size] = (uint8_t)crc;
+    packet[5 + payload_size] = (uint8_t)(crc >> 8);
+    return UsbSerial_send(packet, payload_size + 6U);
+}
+
+enum {
+    SLAM_LOG_MATCH = 1, SLAM_LOG_LOOP_COMMIT = 2,
+    SLAM_LOG_BOOTSTRAP = 1, SLAM_LOG_VALID = 2, SLAM_LOG_DEGENERATE = 4,
+    SLAM_LOG_ACCEPTED = 8, SLAM_LOG_MAPPING = 16
+};
+
+static void send_slam_diagnostic(uint8_t event, uint8_t flags, uint64_t time_us,
+                                 Pose before, Pose after, const SlamMatchResult *match)
+{
+    enum { PAYLOAD_SIZE = 60 };
+    uint8_t packet[PAYLOAD_SIZE + 6];
+    packet[4] = 'D'; packet[5] = 1; packet[6] = event; packet[7] = flags;
+    const uint32_t event_id = ++diagnostic_event_id;
+    memcpy(packet + 8, &event_id, 4);
+    memcpy(packet + 12, &time_us, 8);
+    memcpy(packet + 20, &g_build_map_frames, 4);
+    memcpy(packet + 24, &map_revision, 4);
+    memcpy(packet + 28, &g_build_map_snapshots_sent, 4);
+    const float values[] = {before.x, before.y, before.theta, after.x, after.y, after.theta,
+                            match->score, match->hit_ratio};
+    memcpy(packet + 32, values, sizeof(values));
+    if (!UsbSerial_can_send(sizeof(packet)) || !send_map_packet(packet, PAYLOAD_SIZE)) {
+        diagnostic_dropped++;
+    }
+}
 
 /** @brief 同步前台地图句柄、Cell 指针与调试观测统计。 */
 static void sync_front_view(void)
@@ -136,7 +190,7 @@ static inline unsigned encode_snapshot_val(uint8_t obstacle, bool observed)
     return observed ? 1U : 0U;
 }
 
-/* Authoritative binary snapshot (protocol v8: 175x175 covering 14 m x 14 m via 2x2 downsample).
+/* Authoritative binary snapshot (v9 appends diagnostic metadata to the v8 grid).
  * 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
 void App_BuildMap_PublishSnapshot(void)
 {
@@ -145,7 +199,8 @@ void App_BuildMap_PublishSnapshot(void)
         SH = BUILD_MAP_SNAPSHOT_HEIGHT,
         HEADER_SIZE = 19,
         CELLS_SIZE = (BUILD_MAP_SNAPSHOT_CELLS + 3) / 4,
-        PAYLOAD_SIZE = HEADER_SIZE + CELLS_SIZE
+        DIAGNOSTIC_SIZE = 20,
+        PAYLOAD_SIZE = HEADER_SIZE + CELLS_SIZE + DIAGNOSTIC_SIZE
     };
     static uint8_t packet[4 + PAYLOAD_SIZE + 2];
     /* Do not spend a full-grid pass preparing a snapshot USB cannot accept. */
@@ -213,9 +268,7 @@ void App_BuildMap_PublishSnapshot(void)
     }
 
     /* Pass 3: 从片内 SRAM 打包压缩，不再重复跨总线读取片外 SDRAM。 */
-    packet[0] = 0xa5; packet[1] = 0x5a;
-    packet[2] = (uint8_t)PAYLOAD_SIZE; packet[3] = (uint8_t)(PAYLOAD_SIZE >> 8);
-    packet[4] = 'M'; packet[5] = 8;
+    packet[4] = 'M'; packet[5] = 9;
     memcpy(packet + 6, &g_build_map_frames, 4);
     memcpy(packet + 10, &last_map_pose.x, 4);
     memcpy(packet + 14, &last_map_pose.y, 4);
@@ -228,19 +281,13 @@ void App_BuildMap_PublishSnapshot(void)
         const unsigned value = encode_snapshot_val(snap_obs[i], observed);
         packed[i >> 2U] |= (uint8_t)(value << ((i & 3U) * 2U));
     }
-    static const uint16_t crc_table[16] = {
-        0x0000, 0xcc01, 0xd801, 0x1400, 0xf001, 0x3c00, 0x2800, 0xe401,
-        0xa001, 0x6c00, 0x7800, 0xb401, 0x5000, 0x9c01, 0x8801, 0x4400
-    };
-    uint16_t crc = 0xffffU;
-    for (unsigned i = 2; i < 4U + PAYLOAD_SIZE; ++i) {
-        crc ^= packet[i];
-        crc = (uint16_t)((crc >> 4) ^ crc_table[crc & 15U]);
-        crc = (uint16_t)((crc >> 4) ^ crc_table[crc & 15U]);
-    }
-    packet[4 + PAYLOAD_SIZE] = (uint8_t)crc;
-    packet[5 + PAYLOAD_SIZE] = (uint8_t)(crc >> 8);
-    if (UsbSerial_send(packet, sizeof(packet))) {
+    uint8_t *metadata = packed + CELLS_SIZE;
+    const uint32_t snapshot_id = g_build_map_snapshots_sent + 1U;
+    memcpy(metadata, &snapshot_id, 4);
+    memcpy(metadata + 4, &t0, 8);
+    memcpy(metadata + 12, &map_revision, 4);
+    memcpy(metadata + 16, &diagnostic_dropped, 4);
+    if (send_map_packet(packet, PAYLOAD_SIZE)) {
         g_build_map_snapshots_sent++;
     } else {
         g_build_map_stream_dropped++;
@@ -286,6 +333,9 @@ void App_BuildMap_Init(void)
     g_build_map_skipped_no_pose = 0;
     g_build_map_stream_dropped = 0;
     g_build_map_snapshots_sent = 0;
+    map_revision = 0;
+    map_swap_us = 0;
+    diagnostic_event_id = diagnostic_dropped = 0;
     g_slam_scans = 0;
     g_slam_keyframes = 0;
     g_slam_loop_closures = 0;
@@ -336,7 +386,8 @@ void App_BuildMap_Init(void)
         .pending_scans = pool->pending_scans,
         .max_pending_scans = SLAM_BOARD_MAX_PENDING,
         .front_rays = fast->front_rays,
-        .back_rays = pool->back_rays
+        .back_rays = pool->back_rays,
+        .on_map_swap = record_map_swap
     };
 
     SlamConfig slam_cfg = Slam_DefaultConfig(&cfg);
@@ -389,13 +440,21 @@ bool App_BuildMap_BackendStep(void)
 bool App_BuildMap_CommitBackend(void)
 {
     if (!map_ready || !slam_enabled) return false;
-    if (s_sdram_pool->engine.mode != SLAM_MODE_MAPPING ||
-        !s_sdram_pool->engine.backend_ready_to_commit) {
+    SlamEngine *engine = &s_sdram_pool->engine;
+    if (engine->mode != SLAM_MODE_MAPPING || !engine->backend_ready_to_commit) {
         return false;
     }
-    if (!Slam_CommitBackend(&s_sdram_pool->engine)) return false;
+    /* Compare the same odometry pose under the old and new map transforms. */
+    const Pose odom = s_fast_sram.front_scan.odom_pose;
+    Pose before = engine->last_pose;
+    (void)Slam_OdomToMapPose(engine, odom, &before);
+    if (!Slam_CommitBackend(engine)) return false;
     sync_front_view();
-    last_map_pose = s_sdram_pool->engine.last_pose;
+    last_map_pose = engine->last_pose;
+    Pose after = last_map_pose;
+    (void)Slam_OdomToMapPose(engine, odom, &after);
+    send_slam_diagnostic(SLAM_LOG_LOOP_COMMIT, SLAM_LOG_MAPPING, map_swap_us,
+                         before, after, &engine->stats.last_loop);
     return true;
 }
 
@@ -470,9 +529,13 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
 
     if (SlamScanAccum_PushPacket(&s_fast_sram.accum, rays, valid, pose,
                                  &s_fast_sram.front_scan)) {
+        SlamEngine *engine = &s_sdram_pool->engine;
+        Pose predicted = s_fast_sram.front_scan.odom_pose;
+        const bool initialized = Slam_OdomToMapPose(engine, predicted, &predicted);
+        const uint32_t accepted_before = engine->stats.frontend_accepted;
         Pose corrected = pose;
         uint64_t t0 = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
-        bool stepped = Slam_FrontendStep(&s_sdram_pool->engine, &s_fast_sram.front_scan, &corrected);
+        bool stepped = Slam_FrontendStep(engine, &s_fast_sram.front_scan, &corrected);
         if (g_timestamp_ready) {
             g_slam_frontend_us = (uint32_t)(gpt_get_timestamp_us() - t0);
         }
@@ -481,6 +544,13 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             last_map_pose = corrected;
             send_pose = corrected;
             g_build_map_frames++;
+            const SlamMatchResult *match = &engine->stats.last_match;
+            uint8_t flags = engine->mode == SLAM_MODE_MAPPING ? SLAM_LOG_MAPPING : 0;
+            if (!initialized) flags |= SLAM_LOG_BOOTSTRAP;
+            if (match->valid) flags |= SLAM_LOG_VALID;
+            if (match->degenerate) flags |= SLAM_LOG_DEGENERATE;
+            if (engine->stats.frontend_accepted != accepted_before) flags |= SLAM_LOG_ACCEPTED;
+            send_slam_diagnostic(SLAM_LOG_MATCH, flags, t0, predicted, corrected, match);
         }
     }
     if (ray_observer) {

@@ -41,7 +41,7 @@ extern float g_lidar_angle_sign;
 /** @brief 初始化真实数据建图模块与 SDRAM SLAM 工作区。 */
 void App_BuildMap_Init(void);
 
-/** @brief 打包并经 USB 发送当前前台闭运算障碍快照（版本 8）。 */
+/** @brief 经 USB 发送当前前台闭运算障碍快照及诊断元数据（版本 9）。 */
 void App_BuildMap_PublishSnapshot(void);
 
 /**

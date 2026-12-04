@@ -6,12 +6,35 @@
 #include <string.h>
 #include <math.h>
 bool Serial_debug_send(const uint8_t *data, uint32_t len) { (void)data; (void)len; return true; }
-static uint8_t snapshot[(BUILD_MAP_SNAPSHOT_CELLS + 3U) / 4U + 25U];
+static uint8_t snapshot[(BUILD_MAP_SNAPSHOT_CELLS + 3U) / 4U + 45U];
 static uint32_t snapshot_size;
+static uint8_t last_diagnostic[66];
+static unsigned diagnostics;
 static bool tx_available = true;
 bool UsbSerial_can_send(uint32_t len) { return tx_available && len <= sizeof(snapshot); }
 bool UsbSerial_send(const uint8_t *data, uint32_t len) {
-    assert(len <= sizeof(snapshot)); memcpy(snapshot, data, len); snapshot_size = len; return true;
+    assert(len <= sizeof(snapshot));
+    if (data[4] == 'D') {
+        assert(len == sizeof(last_diagnostic) && data[5] == 1);
+        memcpy(last_diagnostic, data, len);
+        diagnostics++;
+    } else {
+        memcpy(snapshot, data, len);
+        snapshot_size = len;
+    }
+    return true;
+}
+
+static void assert_packet_checksum(const uint8_t *packet, uint32_t size)
+{
+    uint16_t checksum = 0xffffU;
+    for (unsigned i = 2; i < size - 2U; ++i) {
+        checksum ^= packet[i];
+        for (unsigned k = 0; k < 8; ++k) {
+            checksum = (uint16_t)((checksum >> 1) ^ ((checksum & 1U) ? 0xa001U : 0U));
+        }
+    }
+    assert(checksum == (uint16_t)(packet[size - 2U] | packet[size - 1U] << 8));
 }
 
 bool g_robot_pose_valid;
@@ -83,12 +106,30 @@ static void test_board_slam_adapter(void)
 
     App_BuildMap_Init();
     App_BuildMap_SetSlamEnabled(true);
+    diagnostics = 0;
 
     // 第 1 圈建立参考，第 2~3 圈真车微动而里程计故意多报 8 cm + 0.06 rad 误差
     feed_n10_turn(-1.2f, -1.0f, 0.0f, -1.2f, -1.0f, 0.0f);
+    assert(diagnostics == 1U && (last_diagnostic[7] & 1U));
     feed_n10_turn(-1.1f, -1.0f, 0.0f, -1.02f, -0.94f, 0.06f);
     feed_n10_turn(-1.0f, -1.0f, 0.0f, -0.92f, -0.94f, 0.06f);
     assert(g_slam_scans >= 3U && g_build_map_frames >= 3U && g_slam_last_score > 0.5f);
+    assert(diagnostics == g_build_map_frames && last_diagnostic[6] == 1);
+    assert((last_diagnostic[7] & 26U) == 26U && !(last_diagnostic[7] & 1U));
+    assert_packet_checksum(last_diagnostic, sizeof(last_diagnostic));
+    uint32_t event_id, scan_id, revision, snapshot_id;
+    uint64_t board_us;
+    float values[8];
+    memcpy(&event_id, last_diagnostic + 8, sizeof(event_id));
+    memcpy(&board_us, last_diagnostic + 12, sizeof(board_us));
+    memcpy(&scan_id, last_diagnostic + 20, sizeof(scan_id));
+    memcpy(&revision, last_diagnostic + 24, sizeof(revision));
+    memcpy(&snapshot_id, last_diagnostic + 28, sizeof(snapshot_id));
+    memcpy(values, last_diagnostic + 32, sizeof(values));
+    assert(event_id == diagnostics && scan_id == g_build_map_frames);
+    assert(revision == 0U && snapshot_id == 0U && board_us == gpt_get_timestamp_us());
+    assert(values[6] == g_slam_last_score && values[7] > 0.0f);
+    assert(fabsf(values[3] - 0.2f) < 0.04f);
 
     latest_pose = (Stm32PoseDef){.x = -0.92f, .y = -0.94f, .yaw = 0.06f};
     Pose est;
@@ -106,6 +147,7 @@ static void test_board_slam_adapter(void)
     static Cell frozen_copy[BUILD_MAP_CELLS];
     memcpy(frozen_copy, g_build_map_cells, sizeof(frozen_copy));
     feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    assert(!(last_diagnostic[7] & 16U));
     assert(memcmp(frozen_copy, g_build_map_cells, sizeof(frozen_copy)) == 0);
     latest_pose = (Stm32PoseDef){.x = -0.80f, .y = -0.92f, .yaw = 0.06f};
     assert(App_BuildMap_GetRobotPose(&est));
@@ -161,14 +203,17 @@ int main(void)
     g_build_map_cells[BUILD_MAP_CELLS - 1U].observed = 1;
     g_build_map_cells[BUILD_MAP_CELLS - 1U].log_odds = -1;
     App_BuildMap_PublishSnapshot();
-    assert(snapshot_size == 7682 && snapshot[4] == 'M' && snapshot[5] == 8);
-    assert(snapshot[snapshot_size - 3U] == 1U); /* Last cell followed by three zero padding pairs. */
-    uint16_t checksum=0xffff;
-    for (unsigned i=2;i<snapshot_size-2;i++) {
-        checksum^=snapshot[i];
-        for (unsigned k=0;k<8;k++) checksum=(uint16_t)((checksum>>1)^((checksum&1)?0xa001:0));
-    }
-    assert(checksum==(uint16_t)(snapshot[snapshot_size-2]|snapshot[snapshot_size-1]<<8));
+    assert(snapshot_size == 7702 && snapshot[4] == 'M' && snapshot[5] == 9);
+    const uint8_t *metadata = snapshot + snapshot_size - 22U;
+    assert(metadata[-1] == 1U); /* Last cell followed by three zero padding pairs. */
+    uint32_t snapshot_id, revision, dropped;
+    uint64_t board_us;
+    memcpy(&snapshot_id, metadata, sizeof(snapshot_id));
+    memcpy(&board_us, metadata + 4, sizeof(board_us));
+    memcpy(&revision, metadata + 12, sizeof(revision));
+    memcpy(&dropped, metadata + 16, sizeof(dropped));
+    assert(snapshot_id == 1U && board_us == gpt_get_timestamp_us() && revision == 0U && dropped == 0U);
+    assert_packet_checksum(snapshot, snapshot_size);
     /* Backpressure skips morphology too, leaving the shared scratch untouched. */
     tx_available=false; g_build_map.marks[0]=0x7b;
     App_BuildMap_PublishSnapshot(); assert(g_build_map.marks[0]==0x7b);

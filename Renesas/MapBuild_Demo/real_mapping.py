@@ -1,4 +1,6 @@
 """瑞萨板真实数据实时显示，串口线程收发及维持心跳，Tk 主线程更新地图。"""
+import csv
+from datetime import datetime
 import math
 import queue
 import struct
@@ -23,7 +25,10 @@ SNAPSHOT_LAYOUTS = {
     22519: (300, {4: 6.0, 5: 12.0, 6: 24.0}),
     3926: (125, {7: 10.0}),
     7676: (BOARD_SNAPSHOT_SIZE, {8: BOARD_MAP_SPAN}),
+    7696: (BOARD_SNAPSHOT_SIZE, {9: BOARD_MAP_SPAN}),
 }
+SLAM_DIAGNOSTIC = struct.Struct('<2sBBIQIII8f')
+SNAPSHOT_DIAGNOSTIC = struct.Struct('<IQII')
 
 
 def _crc_entry(value):
@@ -123,7 +128,8 @@ class StreamParser:
             length = int.from_bytes(self.buf[2:4], 'little')
             path_length = 14 <= length <= 6 + 8 * MAX_PATH_POINTS and (length - 6) % 8 == 0
             snapshot_layout = SNAPSHOT_LAYOUTS.get(length)
-            if not path_length and snapshot_layout is None and length != 10 and (
+            is_diagnostic = length == SLAM_DIAGNOSTIC.size
+            if not path_length and snapshot_layout is None and length != 10 and not is_diagnostic and (
                 length < 17 or length > 145 or (length - 17) % 8
             ):
                 self.bad += 1; del self.buf[0]; continue
@@ -139,6 +145,15 @@ class StreamParser:
             frame = self.buf[:total]
             if crc16(frame[2:-2]) != int.from_bytes(frame[-2:], 'little'):
                 self.bad += 1; del self.buf[0]; continue
+            if is_diagnostic:
+                tag, event, flags, event_id, board_us, scan_id, revision, snapshot_id, *values = \
+                    SLAM_DIAGNOSTIC.unpack_from(frame, 4)
+                if tag != b'D\x01' or event not in (1, 2):
+                    self.bad += 1
+                else:
+                    result.append(('slam_diagnostic', event, flags, event_id, board_us,
+                                   scan_id, revision, snapshot_id, *values))
+                del self.buf[:total]; continue
             if is_path:
                 count = (length - 6) // 8
                 points = tuple(struct.iter_unpack('<ff', frame[10:-2]))
@@ -164,7 +179,11 @@ class StreamParser:
                 packed = np.frombuffer(frame, dtype=np.uint8, count=(size * size + 3) // 4, offset=23)
                 unpacked = (packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3
                 cells = unpacked.ravel()[:size * size].reshape(size, size)
-                result.append(('map', seq, (x, y, yaw) if frame[22] else None, cells, spans[frame[5]]))
+                snapshot = ('map', seq, (x, y, yaw) if frame[22] else None, cells, spans[frame[5]])
+                if frame[5] == 9:
+                    metadata = SNAPSHOT_DIAGNOSTIC.unpack_from(frame, 23 + packed.size)
+                    snapshot += (metadata,)
+                result.append(snapshot)
                 del self.buf[:total]; continue
             seq, x, y, yaw, count = struct.unpack_from('<IfffB', frame, 4)
             if count > 16 or length != 17 + 8 * count:
@@ -175,6 +194,57 @@ class StreamParser:
             result.append((seq, (x, y, yaw), rays))
             del self.buf[:total]
         return result
+
+
+class SlamDiagnosticLog:
+    fields = (
+        'event', 'board_us', 'pc_receive_unix_ns', 'event_id', 'scan_id', 'snapshot_id',
+        'map_revision', 'diagnostic_dropped_total', 'mapping', 'match_result',
+        'match_valid', 'match_degenerate', 'score', 'hit_ratio',
+        'before_x_m', 'before_y_m', 'before_yaw_rad', 'after_x_m', 'after_y_m', 'after_yaw_rad',
+        'occupied_added', 'occupied_removed',
+    )
+
+    def __init__(self, path):
+        self.stream = path.open('x', encoding='utf-8', newline='', buffering=1)
+        self.writer = csv.DictWriter(self.stream, self.fields)
+        self.previous_occupied = None
+        try:
+            self.writer.writeheader()
+        except OSError:
+            self.stream.close()
+            raise
+
+    def record(self, frame):
+        if frame[0] == 'slam_diagnostic':
+            (_, event, flags, event_id, board_us, scan_id, revision, snapshot_id,
+             before_x, before_y, before_yaw, after_x, after_y, after_yaw, score, hit_ratio) = frame
+            row = dict(event='match' if event == 1 else 'loop_commit', board_us=board_us,
+                       event_id=event_id, scan_id=scan_id, map_revision=revision,
+                       snapshot_id=snapshot_id, mapping=int(bool(flags & 16)), score=score, hit_ratio=hit_ratio,
+                       before_x_m=before_x, before_y_m=before_y, before_yaw_rad=before_yaw,
+                       after_x_m=after_x, after_y_m=after_y, after_yaw_rad=after_yaw)
+            if event == 1:
+                row['match_result'] = 'bootstrap' if flags & 1 else ('accepted' if flags & 8 else 'fallback')
+                row['match_valid'] = int(bool(flags & 2))
+                row['match_degenerate'] = int(bool(flags & 4))
+        elif frame[0] == 'map' and len(frame) == 6:
+            _, scan_id, _, cells, _, metadata = frame
+            snapshot_id, board_us, revision, dropped = metadata
+            row = dict(event='snapshot', board_us=board_us, scan_id=scan_id,
+                       snapshot_id=snapshot_id, map_revision=revision, diagnostic_dropped_total=dropped)
+            occupied = cells >= 2
+            if self.previous_occupied is not None:
+                row['occupied_added'] = np.count_nonzero(occupied & ~self.previous_occupied)
+                row['occupied_removed'] = np.count_nonzero(~occupied & self.previous_occupied)
+            self.previous_occupied = occupied
+        else:
+            return
+        row['pc_receive_unix_ns'] = time.time_ns()
+        self.writer.writerow(row)
+
+    def close(self):
+        self.stream.close()
 
 
 class RealMappingWindow:
@@ -214,6 +284,8 @@ class RealMappingWindow:
         view_min, view_max = MAP_VIEW_LIMITS
         self.status = tk.StringVar(value=f'连接后等待板端地图快照，显示范围 {view_min:+g} 至 {view_max:+g} 米。')
         ttk.Label(self.win, textvariable=self.status).pack(fill='x', padx=8)
+        self.log_status = tk.StringVar(value='连接后自动保存建图诊断 CSV。')
+        ttk.Label(self.win, textvariable=self.log_status).pack(fill='x', padx=8)
         self.fig = Figure(figsize=(7, 7)); self.fig.subplots_adjust(left=.12, right=.95, bottom=.12, top=.95); self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, self.win); self.canvas.get_tk_widget().pack(fill='both', expand=True)
         self.refresh(); self.clear(); self.win.after(100, self.tick)
@@ -290,7 +362,16 @@ class RealMappingWindow:
         except Exception as exc:
             messagebox.showerror('串口连接失败', str(exc), parent=self.win); return
         self.stop.clear(); self.parser = StreamParser(); self.queue = queue.Queue(maxsize=64); self.clear()
-        self.worker = threading.Thread(target=self.read_loop, daemon=True); self.worker.start()
+        log = None
+        directory = Path(__file__).resolve().parent / 'out' / 'slam_diagnostics'
+        path = directory / f'slam_{datetime.now():%Y%m%d_%H%M%S_%f}.csv'
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            log = SlamDiagnosticLog(path)
+            self.log_status.set(f'自动保存诊断日志 · {path.name}')
+        except OSError as exc:
+            self.log_status.set(f'无法创建诊断日志 · {exc}')
+        self.worker = threading.Thread(target=self.read_loop, args=(log,), daemon=True); self.worker.start()
         self.write_navigation_aux(NAV_GET_PATH, 0)
         self.status.set(f'已连接 {self.port.get()}，等待板端地图快照；请确认烧录了支持快照的固件。')
 
@@ -302,8 +383,9 @@ class RealMappingWindow:
             except queue.Empty: pass
             self.queue.put_nowait(event)
 
-    def read_loop(self):
+    def read_loop(self, log=None):
         last_heartbeat = 0.0
+        log_failed = False
         try:
             while not self.stop.is_set():
                 now = time.monotonic()
@@ -316,6 +398,12 @@ class RealMappingWindow:
                 read_size = min(32768, waiting) if isinstance(waiting, int) and waiting > 0 else 4096
                 data = self.device.read(read_size)
                 for frame in self.parser.feed(data):
+                    if log is not None and not log_failed:
+                        try:
+                            log.record(frame)
+                        except OSError as exc:
+                            log_failed = True
+                            self.post_event(('log_error', str(exc)))
                     if frame[0] == 'map':
                         with self.map_lock: self.latest_map = frame
                     elif frame[0] == 'path':
@@ -323,6 +411,12 @@ class RealMappingWindow:
                     elif frame[0] == 'navigation': self.post_event(frame)
         except Exception as exc:
             if not self.stop.is_set(): self.post_event(('error', str(exc)))
+        finally:
+            if log is not None:
+                try:
+                    log.close()
+                except OSError as exc:
+                    self.post_event(('log_error', str(exc)))
 
     def write_navigation_aux(self, command, sequence):
         """发送路径同步帧，保留普通导航命令的确认状态。"""
@@ -355,6 +449,9 @@ class RealMappingWindow:
             try: item = self.queue.get_nowait()
             except queue.Empty: break
             if item[0] == 'error': self.status.set('串口异常：' + item[1]); self.disconnect(); break
+            if item[0] == 'log_error':
+                self.log_status.set(f'诊断日志写入失败 · {item[1]}')
+                continue
             if item[0] == 'navigation':
                 _, cmd, seq, state, error, count, target = item
                 self.last_nav_received = now
@@ -373,7 +470,8 @@ class RealMappingWindow:
         if received:
             self.map_pose = pose
             self.draw(pose)
-            self.status.set(f'显示板端闭运算地图；快照 {self.count}，板端帧 {self.last}，CRC/格式错误 {self.parser.bad}')
+            snapshot_id = latest[5][0] if latest is not None and len(latest) == 6 else self.count
+            self.status.set(f'显示板端闭运算地图；快照 {snapshot_id}，板端帧 {self.last}，CRC/格式错误 {self.parser.bad}')
         if latest_path is not None and self.device:
             _, seq, points = latest_path
             if self.requested_plan is None or seq == self.requested_plan:

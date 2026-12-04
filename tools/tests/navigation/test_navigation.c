@@ -59,7 +59,7 @@ bool UsbSerial_send(const uint8_t *p, uint32_t n)
         path_length = n;
         ++path_frames;
     } else if (p[4] == 'M') {
-        assert(n == 7682U && p[5] == 8);
+        assert(n == 7702U && p[5] == 9);
     } else {
         assert(n >= 23U && n == (uint32_t)(23U + 8U * p[20]));
     }

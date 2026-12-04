@@ -245,6 +245,16 @@ static void test_pose_graph_loop_closure(void)
            before_err, after_err, final_cost);
 }
 
+static unsigned map_swaps;
+static SlamEngine *swap_engine;
+static const Cell *before_swap_cells;
+
+static void record_test_swap(void)
+{
+    assert(Slam_GetFrontMap(swap_engine)->cells != before_swap_cells);
+    map_swaps++;
+}
+
 static void test_large_loop_requires_confirmation(SlamEngine *eng)
 {
     Slam_Reset(eng);
@@ -266,6 +276,10 @@ static void test_large_loop_requires_confirmation(SlamEngine *eng)
     eng->ws.keyframes[current].odom_pose = eng->ws.keyframes[current].pose;
     eng->kf_count = (uint16_t)(current + 1U);
     Cell *front = Slam_GetFrontMap(eng)->cells;
+    swap_engine = eng;
+    before_swap_cells = front;
+    map_swaps = 0U;
+    eng->ws.on_map_swap = record_test_swap;
     assert(!Slam_BackendStep(eng));
     assert(eng->stats.last_loop.valid && !eng->stats.last_loop.degenerate);
     assert(eng->stats.last_loop.score >= 0.85f && eng->stats.last_loop.hit_ratio >= 0.82f);
@@ -285,8 +299,12 @@ static void test_large_loop_requires_confirmation(SlamEngine *eng)
             (uint16_t)(i - 1U), i, relative, eng->cfg.odom_info_xy, eng->cfg.odom_info_theta, 0U
         };
     }
-    assert(Slam_BackendStep(eng) && Slam_CommitBackend(eng));
+    assert(Slam_BackendStep(eng));
+    assert(map_swaps == 0U && Slam_GetFrontMap(eng)->cells == front);
+    assert(Slam_CommitBackend(eng));
+    assert(map_swaps == 1U);
     assert(eng->stats.loop_closures == 1U && Slam_GetFrontMap(eng)->cells != front);
+    eng->ws.on_map_swap = NULL;
 }
 
 static void test_full_engine_and_localization_mode(void)

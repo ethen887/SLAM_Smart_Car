@@ -70,6 +70,7 @@ typedef struct {
     uint16_t max_pending_scans; /**< 增量扫描缓存容量（建议 >= 16）。 */
     Ray *front_rays;           /**< 前台插图独占的射线转换缓冲，容量 >= SLAM_MAX_SCAN_POINTS。 */
     Ray *back_rays;            /**< 后台重绘独占的射线转换缓冲，容量 >= SLAM_MAX_SCAN_POINTS。 */
+    void (*on_map_swap)(void); /**< 可选观测回调，前台交换地图缓冲后立即调用。 */
 } SlamWorkspace;
 
 /** @brief SLAM 运行统计与诊断信息。 */

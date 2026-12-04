@@ -1,13 +1,16 @@
+import csv
+from pathlib import Path
 import queue
 import threading
 import math
 import struct
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import numpy as np
 from matplotlib.figure import Figure
-from real_mapping import RealMappingWindow, StreamParser, crc16, map_rays, relative_pose, real_map_settings, obstacle_boxes, navigation_command
+from real_mapping import RealMappingWindow, SlamDiagnosticLog, StreamParser, crc16, map_rays, relative_pose, real_map_settings, obstacle_boxes, navigation_command
 from simulation import Grid, defaults
 from run_demo import build
 
@@ -197,6 +200,63 @@ class RealStreamTest(unittest.TestCase):
                 self.assertEqual(row[4], span)
                 self.assertEqual(decoded_path, ('path', 42, ((1.0, -2.0),) * 490))
                 self.assertEqual(parser.bad, 0)
+
+    def test_reader_logs_all_v9_snapshots_and_actual_loop_commit(self):
+        def framed(payload):
+            body = struct.pack('<H', len(payload)) + payload
+            return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+
+        def snapshot(snapshot_id, board_us, revision, first_cells):
+            header = b'M\x09' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
+            grid = bytes([first_cells]) + bytes(7656)
+            return framed(header + grid + struct.pack('<IQII', snapshot_id, board_us, revision, 3))
+
+        def diagnostic(kind, flags, event_id, board_us, revision, snapshot_id):
+            return framed(struct.pack('<2sBBIQIII8f', b'D\x01', kind, flags, event_id, board_us,
+                                      42, revision, snapshot_id, 0.5, 1.0, 0.25,
+                                      0.75, 1.25, 0.5, 0.875, 0.75))
+
+        first = snapshot(7, 110_000, 0, 2)
+        chunks = iter([diagnostic(1, 26, 8, 100_000, 0, 6) + first[:83],
+                       first[83:] + diagnostic(2, 16, 9, 120_000, 1, 7) + snapshot(8, 130_000, 1, 12)])
+        window = RealMappingWindow.__new__(RealMappingWindow)
+        window.stop = threading.Event()
+        window.write_lock = threading.Lock()
+        window.map_lock = threading.Lock()
+        window.latest_map = None
+        window.queue = queue.Queue(maxsize=64)
+        window.parser = StreamParser()
+        window.device = Mock()
+        window.device.write.return_value = 10
+
+        def read(_size):
+            data = next(chunks, None)
+            if data is None:
+                window.stop.set()
+                return b''
+            return data
+
+        window.device.read.side_effect = read
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'slam.csv'
+            window.read_loop(SlamDiagnosticLog(path))
+            with path.open(encoding='utf-8', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+
+        self.assertTrue(window.queue.empty())
+        self.assertEqual(window.parser.bad, 0)
+        self.assertEqual(window.latest_map[5], (8, 130_000, 1, 3))
+        self.assertEqual([row['event'] for row in rows], ['match', 'snapshot', 'loop_commit', 'snapshot'])
+        self.assertEqual([row['scan_id'] for row in rows], ['42'] * 4)
+        self.assertEqual([row['map_revision'] for row in rows], ['0', '0', '1', '1'])
+        self.assertEqual([row['snapshot_id'] for row in rows], ['6', '7', '7', '8'])
+        self.assertEqual([row['board_us'] for row in rows], ['100000', '110000', '120000', '130000'])
+        self.assertEqual(rows[0]['match_result'], 'accepted')
+        self.assertEqual(rows[0]['score'], '0.875')
+        self.assertEqual(rows[0]['before_x_m'], '0.5')
+        self.assertEqual(rows[0]['after_x_m'], '0.75')
+        self.assertEqual(rows[-1]['occupied_added'], '1')
+        self.assertEqual(rows[-1]['occupied_removed'], '1')
 
     def test_obstacle_boxes_use_closed_cells(self):
         mask = np.zeros((8, 8), dtype=bool)

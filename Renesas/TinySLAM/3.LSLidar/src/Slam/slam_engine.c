@@ -410,6 +410,7 @@ bool Slam_CommitBackend(SlamEngine *engine)
     Cell *tmp_cells = engine->front_map.cells;
     engine->front_map.cells = engine->back_map.cells;
     engine->back_map.cells = tmp_cells;
+    if (engine->ws.on_map_swap) engine->ws.on_map_swap();
 
     // 2. 提交回环边并写回优化后的关键帧位姿、立即刷新 map_T_odom
     if (engine->has_pending_loop_edge && engine->edge_count < engine->ws.max_edges) {
