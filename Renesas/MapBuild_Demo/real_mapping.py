@@ -95,7 +95,7 @@ def obstacle_boxes(occupied, min_cells=1):
 
 
 NAV_PLAN, NAV_PATH_RECEIVED, NAV_GET_PATH = 8, 9, 10
-NAV_PLANNING, NAV_READY, NAV_RUNNING, NAV_PREVIEW = 1, 2, 3, 8
+NAV_PLANNING, NAV_READY, NAV_RUNNING, NAV_RECOVERING, NAV_PREVIEW = 1, 2, 3, 7, 8
 MAX_PATH_POINTS = 1500
 
 
@@ -107,10 +107,11 @@ def navigation_command(command, sequence, goal=None):
 
 
 NAV_STATES = ('手动建图', 'NavFn 规划中', '路线就绪，按手柄 START 发车', '自动运行', '已停止',
-              '已到达终点', '错误', '暂停，等待恢复', '等待路径预览')
-NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效位姿', '路径或搜索工作区容量不足',
-              '等待通信恢复', '起终点或路径受到障碍物阻挡', '小车已偏离规划起点，请重新点选终点',
-              '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败')
+              '已到达终点', '错误', '自主恢复中', '等待路径预览')
+NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效地图位姿', '路径或搜索工作区容量不足',
+              '等待通信恢复', '起终点或路径受到障碍物阻挡', '小车已偏离预览起点',
+              '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败',
+              '底盘里程计缺失或超时（150 ms）', '等待足够的里程计样本估算速度', '制动中，等待车身停稳')
 
 
 class StreamParser:
@@ -203,12 +204,14 @@ class SlamDiagnosticLog:
         'match_valid', 'match_degenerate', 'score', 'hit_ratio',
         'before_x_m', 'before_y_m', 'before_yaw_rad', 'after_x_m', 'after_y_m', 'after_yaw_rad',
         'occupied_added', 'occupied_removed',
+        'navigation_state', 'navigation_error', 'navigation_path_points', 'navigation_target_index',
     )
 
     def __init__(self, path):
         self.stream = path.open('x', encoding='utf-8', newline='', buffering=1)
         self.writer = csv.DictWriter(self.stream, self.fields)
         self.previous_occupied = None
+        self.previous_navigation = None
         try:
             self.writer.writeheader()
         except OSError:
@@ -238,6 +241,14 @@ class SlamDiagnosticLog:
                 row['occupied_added'] = np.count_nonzero(occupied & ~self.previous_occupied)
                 row['occupied_removed'] = np.count_nonzero(~occupied & self.previous_occupied)
             self.previous_occupied = occupied
+        elif frame[0] == 'navigation':
+            _, _, _, state, error, count, target = frame
+            status = (state, error)
+            if status == self.previous_navigation:
+                return
+            row = dict(event='navigation', navigation_state=state, navigation_error=error,
+                       navigation_path_points=count, navigation_target_index=target)
+            self.previous_navigation = status
         else:
             return
         row['pc_receive_unix_ns'] = time.time_ns()
@@ -263,7 +274,7 @@ class RealMappingWindow:
         ttk.Button(top, text='断开', command=self.disconnect).pack(side='left')
         ttk.Label(top, text='显示板端地图快照').pack(side='left', padx=8)
         navigation_bar = ttk.Frame(self.win); navigation_bar.pack(fill='x', padx=8, pady=4)
-        ttk.Label(navigation_bar, text='建图后左键点选地图终点，预览后按手柄 START 启停').pack(side='left', padx=6)
+        ttk.Label(navigation_bar, text='建图后左键点选地图终点，按一次手柄 START 发车').pack(side='left', padx=6)
         ttk.Button(navigation_bar, text='Stop（急停）', command=lambda: self.send_navigation(4)).pack(side='left')
         ttk.Button(navigation_bar, text='手动控制', command=lambda: self.send_navigation(6)).pack(side='left', padx=6)
         self.nav_status = tk.StringVar(value='导航：等待连接。')
@@ -300,7 +311,7 @@ class RealMappingWindow:
         if not self.device or self.map_pose is None:
             self.nav_status.set('导航：请先连接并等待板端地图和位姿。')
             return
-        if self.nav_state in (NAV_PLANNING, NAV_RUNNING) or self.pending_navigation:
+        if self.nav_state in (NAV_PLANNING, NAV_RUNNING, NAV_RECOVERING) or self.pending_navigation:
             return
         self.send_navigation(NAV_PLAN, (event.xdata, event.ydata))
 

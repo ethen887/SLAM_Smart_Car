@@ -28,21 +28,21 @@ typedef enum {
     NAV_AVOID_DETOUR = 1,       /**< 走廊出现动态/新增障碍，局部轨迹采样绕行。 */
     NAV_AVOID_WAIT = 2,         /**< 近距受阻急刹等待让行。 */
     NAV_AVOID_BACKUP = 3,       /**< 触障/卡死，沿近期安全路径倒车退出障碍区。 */
-    NAV_AVOID_SCAN = 4          /**< 倒车到位后停稳重扫雷达，再触发融合重规划。 */
+    NAV_AVOID_SCAN = 4          /**< 停稳重扫雷达，再触发融合重规划。 */
 } NavAvoidMode;
 
 /** @brief 单周期避障决策动作指令。 */
 typedef enum {
     NAV_AVOID_ACTION_PASS_THROUGH = 0, /**< 保持走原 RPP 路径跟踪。 */
     NAV_AVOID_ACTION_DRIVE = 1,        /**< 使用输出速度 (v, w)（含正向绕行与负向倒车）。 */
-    NAV_AVOID_ACTION_BRAKE = 2,        /**< 平顺 AEB 减速/停稳重扫等待。 */
+    NAV_AVOID_ACTION_BRAKE = 2,        /**< 直接下发底盘制动。 */
     NAV_AVOID_ACTION_REPLAN = 3,       /**< 请求融合局部障碍的全局重规划。 */
-    NAV_AVOID_ACTION_BLOCKED = 4       /**< 多次倒车重扫与重规划均无可行通道，报错停车。 */
+    NAV_AVOID_ACTION_BLOCKED = 4       /**< 局部脱困阶段结束，交给应用层制动等待和重规划。 */
 } NavAvoidAction;
 
 /** @brief 动态避障控制器参数。 */
 typedef struct {
-    float corridor_lookahead_m;   /**< 全局路径前向动态障碍检测走廊的最大长度（m）。 */
+    float corridor_lookahead_m;   /**< 全局路径前向占据检测走廊的最大长度（m）。 */
     float rejoin_lookahead_m;     /**< 绕行回归参考路径的最小前瞻弧长（m）。 */
     float max_rejoin_search_m;    /**< 回归点被占时继续沿路径前搜的最大弧长（m）。 */
     float avoid_max_linear_mps;   /**< 局部绕行最高线速度（m/s）。 */
@@ -52,7 +52,6 @@ typedef struct {
     float max_wheel_linear_mps;   /**< 单轮极限线速度约束（m/s）。 */
     float max_accel_mps2;         /**< 线加速度限幅（m/s^2）。 */
     float max_decel_mps2;         /**< 常规线减速度限幅（m/s^2）。 */
-    float aeb_decel_mps2;         /**< 紧急避撞 AEB 减速度（m/s^2）。 */
     float max_angular_accel_rps2; /**< 角加速度限幅（rad/s^2）。 */
     float return_dist_m;          /**< 归队允许的最大路径偏离距离（m）。 */
     float return_yaw_rad;         /**< 归队允许的最大路径航向偏差（rad）。 */
@@ -60,9 +59,10 @@ typedef struct {
     float wait_before_replan_s;   /**< 停稳等待多少秒后转入重规划/倒车脱困（s）。 */
     float detour_stuck_timeout_s; /**< 绕行无进展超时阈值（s）。 */
     float replan_cooldown_s;      /**< 两次自动重规划之间的最小冷却间隔（s）。 */
-    uint8_t max_replan_attempts;  /**< 连续自动重规划最大次数上限。 */
+    uint8_t max_replan_attempts;  /**< 每轮局部脱困最多重规划次数，之后原地等待新通路。 */
     float trail_spacing_m;        /**< 记录安全轨迹点的空间间隔（m）。 */
     float backup_speed_mps;       /**< 脱困倒车线速度幅值（m/s）。 */
+    float backup_settle_s;        /**< 发出制动后进入倒车前的最短等待（s）。 */
     float backup_min_dist_m;      /**< 单次倒车至少退出的安全距离（m）。 */
     float backup_max_dist_m;      /**< 单次倒车最大回退距离上限（m）。 */
     float backup_max_time_s;      /**< 单次倒车最长持续时间上限（s）。 */
@@ -87,6 +87,8 @@ typedef struct {
     float backup_origin_y;
     float backup_traveled_m;
     float backup_timer_s;
+    float backup_settle_timer_s;
+    bool recovery_checked;         /**< 当前受阻阶段已尝试回退，留给重规划处理。 */
     float scan_timer_s;
     float stall_ref_x;
     float stall_ref_y;
@@ -94,8 +96,6 @@ typedef struct {
     bool stall_ref_valid;
     float rev_last_v;
     float rev_last_w;
-    float current_s_m;
-    float last_replan_progress_s;
     Pose last_pose;
     bool has_last_pose;
 } NavLocalAvoid;
@@ -135,29 +135,28 @@ void NavLocalAvoid_RecordSafePose(NavLocalAvoid *avoid, Pose pose);
  * @param[in] pose 当前车体地图位姿。
  * @param[in] last_v 上一周期正向前行线速度（m/s）。
  * @param[in] last_w 上一周期正向前行角速度（rad/s）。
+ * @param[in] measured_v 里程计测得的有符号车体线速度（m/s）。
  * @param[in] dt 控制周期（s）。
  * @param[in] tracker_blocked 本周期纯跟踪圆弧检查是否已经触障。
  * @param[in,out] io_target 路径点游标（在绕行推进期间保持单调前移）。
- * @param[in] fused_cost_fn 静态∪动态融合代价查询回调。
+ * @param[in] fused_cost_fn 静态和实时观测的融合代价查询回调。
  * @param[in] fused_ctx 融合回调上下文。
- * @param[in] dyn_cost_fn 纯动态代价查询回调，用于判断走廊是否被新增障碍侵入。
- * @param[in] dyn_ctx 动态回调上下文。
  * @param[in] cfg 避障参数；为 NULL 时使用默认参数。
  * @param[out] out 本周期输出动作与速度指令。
  */
 void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
                         const NavVelocityProfile *profile, Pose pose,
-                        float last_v, float last_w, float dt,
+                        float last_v, float last_w, float measured_v, float dt,
                         bool tracker_blocked, unsigned *io_target,
                         NavAvoidCostFn fused_cost_fn, void *fused_ctx,
-                        NavAvoidCostFn dyn_cost_fn, void *dyn_ctx,
                         const NavLocalAvoidConfig *cfg, NavAvoidOutput *out);
 
 /**
  * @brief 在应用层完成一次局部融合全局重规划后通知避障状态机。
  * @param[in,out] avoid 状态机实例。
- * @param[in] succeeded 重规划是否成功生成新路径；失败且未超重试次数时自动再次倒车退让。
+ * @param[in] succeeded 重规划是否成功生成新路径；失败时保持制动等待重试，或沿安全路径后退。
+ * @param[in] cfg 用于限制连续重规划的频率。
  */
-void NavLocalAvoid_NotifyReplan(NavLocalAvoid *avoid, bool succeeded);
+void NavLocalAvoid_NotifyReplan(NavLocalAvoid *avoid, bool succeeded, const NavLocalAvoidConfig *cfg);
 
 #endif

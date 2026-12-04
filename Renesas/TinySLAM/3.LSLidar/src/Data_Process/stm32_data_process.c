@@ -41,6 +41,12 @@ PoseLookupResult stm32_pose_bracket(uint64_t receive_us, Stm32PoseDef *pose)
                                 receive_us, MAPPING_POSE_MAX_GAP_US, pose);
 }
 
+OdomMotionStatus stm32_odom_motion(uint64_t now_us, uint64_t max_age_us, OdomMotion *out)
+{
+    if (!g_timestamp_ready) return ODOM_MOTION_STALE;
+    return pose_history_motion(pose_history, POSE_HISTORY_SIZE, pose_count, now_us, max_age_us, out);
+}
+
 uint32_t stm32_data_snapshot(void) { return stm32_written; }
 
 // ★ 定义全局最新位姿实体

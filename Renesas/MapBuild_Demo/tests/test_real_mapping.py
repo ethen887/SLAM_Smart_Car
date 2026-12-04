@@ -217,8 +217,11 @@ class RealStreamTest(unittest.TestCase):
                                       0.75, 1.25, 0.5, 0.875, 0.75))
 
         first = snapshot(7, 110_000, 0, 2)
+        recovering = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 7, 11, 327, 0))
+        resumed = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 3, 0, 170, 0))
         chunks = iter([diagnostic(1, 26, 8, 100_000, 0, 6) + first[:83],
-                       first[83:] + diagnostic(2, 16, 9, 120_000, 1, 7) + snapshot(8, 130_000, 1, 12)])
+                       first[83:] + diagnostic(2, 16, 9, 120_000, 1, 7) + snapshot(8, 130_000, 1, 12),
+                       recovering + recovering + resumed])
         window = RealMappingWindow.__new__(RealMappingWindow)
         window.stop = threading.Event()
         window.write_lock = threading.Lock()
@@ -243,9 +246,13 @@ class RealStreamTest(unittest.TestCase):
             with path.open(encoding='utf-8', newline='') as stream:
                 rows = list(csv.DictReader(stream))
 
-        self.assertTrue(window.queue.empty())
+        self.assertEqual(window.queue.qsize(), 3)
         self.assertEqual(window.parser.bad, 0)
         self.assertEqual(window.latest_map[5], (8, 130_000, 1, 3))
+        self.assertEqual([(row['event'], row['navigation_state'], row['navigation_error'],
+                           row['navigation_path_points']) for row in rows[-2:]],
+                         [('navigation', '7', '11', '327'), ('navigation', '3', '0', '170')])
+        rows = rows[:-2]
         self.assertEqual([row['event'] for row in rows], ['match', 'snapshot', 'loop_commit', 'snapshot'])
         self.assertEqual([row['scan_id'] for row in rows], ['42'] * 4)
         self.assertEqual([row['map_revision'] for row in rows], ['0', '0', '1', '1'])

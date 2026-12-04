@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-from real_mapping import (NAV_PATH_RECEIVED, NAV_PLAN, NAV_PREVIEW, NAV_READY,
+from real_mapping import (NAV_PATH_RECEIVED, NAV_PLAN, NAV_PREVIEW, NAV_READY, NAV_RECOVERING,
                           RealMappingWindow, StreamParser, crc16, navigation_command)
 
 
@@ -58,6 +58,17 @@ class NavigationUITest(unittest.TestCase):
             window.tick()
             self.assertIn('按手柄 START 发车', window.nav_status.get())
             device.write.reset_mock()
+            window.queue.put(('navigation', 7, 0, NAV_RECOVERING, 9, 2, 1))
+            window.tick()
+            self.assertIn('自主恢复中', window.nav_status.get())
+            self.assertIn('未找到通往终点的路线', window.nav_status.get())
+            for error, reason in ((2, '等待有效地图位姿'), (11, '底盘里程计缺失或超时'),
+                                  (12, '等待足够的里程计样本'), (13, '等待车身停稳')):
+                window.queue.put(('navigation', 7, 0, NAV_RECOVERING, error, 2, 1))
+                window.tick()
+                self.assertIn(reason, window.nav_status.get())
+            window.select_goal(click)
+            device.write.assert_not_called()
             window.disconnect()
             device.close.assert_called_once()
             device.write.assert_not_called()

@@ -36,6 +36,8 @@ typedef struct {
     bool inflate_unknown;       /**< 允许普通膨胀代价覆盖未知格。关闭时仍可写入 253 或 254。 */
     bool inflate_around_unknown; /**< 把未知格也作为距离变换的膨胀种子。 */
     bool limit_inflation_to_radius; /**< 仅给实际距离在膨胀半径内的格子增加代价。 */
+    bool (*is_cleared)(int gx, int gy, void *ctx); /**< 可选，临时取消已确认空闲的占据种子。 */
+    void *clear_ctx;
 } NavCostmapConfig;
 
 /** @brief 膨胀算法使用的调用方预分配工作区，各数组互不重叠。 */

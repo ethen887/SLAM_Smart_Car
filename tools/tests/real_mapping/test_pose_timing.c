@@ -29,6 +29,23 @@ static void test_mapping_waits_for_odom_batch(void)
     assert(pose.x == 0.10f);
 }
 
+static void test_navigation_motion_samples(void)
+{
+    const TimedPose history[] = {
+        {100000, {.timestamp = UINT32_MAX - 9U, .x = 0.00f}},
+        {110000, {.timestamp = 0U, .x = 0.01f}},
+        {120000, {.timestamp = 10U, .x = 0.02f}},
+        {120000, {.timestamp = 10U, .x = 0.02f}},
+        {300000, {.timestamp = 190U, .x = 0.02f}},
+    };
+    OdomMotion motion;
+    assert(pose_history_motion(history, 5, 1, 100000, 150000, &motion) == ODOM_MOTION_WAIT);
+    assert(pose_history_motion(history, 5, 4, 140000, 150000, &motion) == ODOM_MOTION_READY);
+    assert(fabsf(motion.linear_mps - 1.0f) < 1e-5f && motion.sample_us == 120000);
+    assert(pose_history_motion(history, 5, 4, 271000, 150000, &motion) == ODOM_MOTION_STALE);
+    assert(pose_history_motion(history, 5, 5, 310000, 150000, &motion) == ODOM_MOTION_WAIT);
+}
+
 int main(void)
 {
     assert(stream_time_before_end(1000000, 1152, 115200) == 900000);
@@ -60,5 +77,6 @@ int main(void)
     assert(pose_history_at(history, 3, 4, 350000, 500000, &pose));
     assert(fabsf(pose.x - 5) < 1e-5f);
     test_mapping_waits_for_odom_batch();
+    test_navigation_motion_samples();
     puts("pose timing tests passed");
 }

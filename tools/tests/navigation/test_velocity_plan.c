@@ -115,7 +115,7 @@ static void test_velocity_profile_constraints(void)
         assert(v1 * v1 - v0 * v0 <= 2.0f * vcfg.max_accel_mps2 * ds + 1e-3f);
         assert(v0 * v0 - v1 * v1 <= 2.0f * vcfg.max_decel_mps2 * ds + 1e-3f);
     }
-    assert(peak > 1.04f && peak <= 1.05f);
+    assert(peak > 0.64f && peak <= NAV_DEFAULT_CRUISE_LINEAR_MPS);
 
     // 2. 90 度急弯 + 贴障降速验证
     NavPath corner = make_l_turn_path();
@@ -129,6 +129,40 @@ static void test_velocity_profile_constraints(void)
     assert(apex_min < 0.35f);
     assert(prof.v_limit[25] > apex_min + 0.08f);
     assert(prof.v_limit[prof.count - 1] == 0.0f);
+}
+
+static void test_clearance_cap_on_curved_passage(void)
+{
+    uint8_t costs[40 * 40];
+    memset(costs, NAV_COST_INSCRIBED - 1, sizeof(costs));
+    const NavCostmap narrow = {
+        .width = 40, .height = 40, .resolution = 0.05f,
+        .origin_x = -0.5f, .origin_y = -0.5f, .costs = costs
+    };
+    const float radius = 0.12f;
+    NavPath curve = {.count = 0};
+    for (int i = 0; i <= 44; ++i) {
+        const float angle = 0.10f * (float)i;
+        NavPath_AddPoint(&curve, radius * sinf(angle), radius * (1.0f - cosf(angle)), angle);
+    }
+    NavVelocityProfileConfig cfg;
+    NavVelocityProfile_DefaultConfig(&cfg);
+    NavVelocityProfile profile;
+    assert(NavVelocityProfile_Build(&curve, NULL, &cfg, &profile));
+    const float open_curve_speed = profile.v_limit[22];
+    assert(NavVelocityProfile_Build(&curve, &narrow, &cfg, &profile));
+    assert(open_curve_speed > NAV_DEFAULT_PASSAGE_LINEAR_MPS);
+    assert(fabsf(profile.v_limit[22] - open_curve_speed) < 1e-4f);
+
+    NavPath straight = make_straight_path(1.0f, 40);
+    assert(NavVelocityProfile_Build(&straight, &narrow, &cfg, &profile));
+    assert(fabsf(profile.v_limit[20] - cfg.max_linear_vel_mps * cfg.cost_slowdown_gain) < 1e-4f);
+    assert(profile.v_limit[profile.count - 1] == 0.0f);
+
+    /* A real turning limit may be lower than the preferred passage speed. */
+    cfg.max_angular_vel_rps = 0.6f;
+    assert(NavVelocityProfile_Build(&curve, &narrow, &cfg, &profile));
+    assert(profile.v_limit[22] <= cfg.max_angular_vel_rps * radius + 1e-4f);
 }
 
 static void test_tracker_50hz_and_obstacle_stop(void)
@@ -155,7 +189,7 @@ static void test_tracker_50hz_and_obstacle_stop(void)
 
     for (int step = 0; step < 1200; ++step) {
         NavTrackOutput out;
-        NavTracker_Step(&tracker, &path, &prof, robot, 0.02f, &target,
+        NavTracker_Step(&tracker, &path, &prof, robot, tracker.last_v, 0.02f, &target,
                         check_test_obstacle, &obs, &tcfg, &out);
         assert(fabsf(out.v) <= 1.05f && fabsf(out.w) <= 2.00f);
         assert(fabsf(out.v) + 0.5f * tcfg.wheel_track_m * fabsf(out.w) <= tcfg.max_wheel_linear_mps + 1e-3f);
@@ -182,17 +216,39 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     target = 22U;
     obs = (TestObstacle){.has_blocker = true, .bx = 1.65f, .by = 0.0f, .radius = 0.10f};
     NavTrackOutput stop_out;
-    NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.95f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f && stop_out.w == 0.0f);
 
-    tracker.last_v = 0.95f;
+    tracker.last_v = 0.30f;
+    tcfg.max_linear_vel_mps = 0.95f;
     target = 22U;
-    obs.bx = 2.06f;
+    obs.bx = 1.88f;
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.80f, 0.02f, &target,
+                    check_test_obstacle, &obs, &tcfg, &stop_out);
+    assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
+
+    tracker.last_v = 0.65f;
+    target = 22U;
+    obs.bx = 1.92f;
     NavTrackOutput slow_out;
-    NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.65f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &slow_out);
-    assert(slow_out.status == NAV_TRACK_DRIVE && slow_out.v > 0.0f && slow_out.v < 0.95f);
+    assert(slow_out.status == NAV_TRACK_DRIVE && slow_out.v > 0.0f && slow_out.v < 0.65f);
+
+    /* 起步圆弧必须按新的通行速度留够停车距离。 */
+    NavTracker_Reset(&tracker);
+    target = 0U;
+    robot = (Pose){0};
+    obs = (TestObstacle){.has_blocker = true, .bx = 0.23f, .radius = 0.10f};
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.0f, 0.02f, &target,
+                    check_test_obstacle, &obs, &tcfg, &stop_out);
+    assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
+
+    obs.bx = 0.27f;
+    NavTracker_Step(&tracker, &straight, &prof, robot, 0.0f, 0.02f, &target,
+                    check_test_obstacle, &obs, &tcfg, &slow_out);
+    assert(slow_out.status == NAV_TRACK_DRIVE && slow_out.v >= NAV_DEFAULT_PASSAGE_LINEAR_MPS - 1e-4f);
 }
 
 static NavTrackClearance check_side_wall(float x0, float y0, float x1, float y1, void *ctx)
@@ -223,7 +279,7 @@ static void test_tracker_rotate_exit_near_wall(void)
 
     for (int step = 0; step < 800; ++step) {
         NavTrackOutput out;
-        NavTracker_Step(&tracker, &straight, &prof, robot, 0.02f, &target,
+        NavTracker_Step(&tracker, &straight, &prof, robot, tracker.last_v, 0.02f, &target,
                         check_side_wall, NULL, &tcfg, &out);
         if (out.v > peak_v) peak_v = out.v;
         if (out.status == NAV_TRACK_GOAL_REACHED) {
@@ -245,6 +301,7 @@ int main(void)
 {
     test_path_smoother_respects_costmap();
     test_velocity_profile_constraints();
+    test_clearance_cap_on_curved_passage();
     test_tracker_50hz_and_obstacle_stop();
     test_tracker_rotate_exit_near_wall();
     puts("Velocity planning, smoothing and 50Hz RPP tracking tests passed");

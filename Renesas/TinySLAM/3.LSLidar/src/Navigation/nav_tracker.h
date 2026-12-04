@@ -31,6 +31,7 @@ typedef struct {
     float min_lookahead_m;        /**< 最小前瞻距离（m）。 */
     float max_lookahead_m;        /**< 最大前瞻距离（m）。 */
     float max_linear_vel_mps;     /**< 在线线速度上限（m/s）。 */
+    float min_passage_vel_mps;    /**< 非终点路段优先保持的通行速度，受动力学和制动约束（m/s）。 */
     float min_approach_vel_mps;   /**< 接近终点前的最低蠕行速度，避免未进容差前提前停住（m/s）。 */
     float max_angular_vel_rps;    /**< 在线角速度上限（rad/s）。 */
     float wheel_track_m;          /**< 左右轮距（m）。 */
@@ -44,6 +45,8 @@ typedef struct {
     float rotate_angular_vel_rps; /**< 原地对准/终点对向的最大角速度（rad/s）。 */
     float goal_tolerance_m;       /**< 终点位置容差（m）。 */
     float safety_margin_m;        /**< 制动距离之外追加的前向安全裕度（m）。 */
+    float reaction_time_s;        /**< 雷达扫描、位姿采样和驱动延时预留（s）。 */
+    float braking_decel_mps2;     /**< 计算停车包络使用的保守减速度（m/s^2）。 */
     float max_collision_check_m;  /**< 单周期前向圆弧碰撞检测最大长度（m）。 */
 } NavTrackerConfig;
 
@@ -84,6 +87,7 @@ bool NavTracker_AtGoal(const NavPath *path, const NavVelocityProfile *profile,
  * @param[in] path 当前导航路径。
  * @param[in] profile 对应的前/后向速度曲线。
  * @param[in] pose 当前车体地图位姿。
+ * @param[in] measured_v 里程计测得的有符号车体线速度（m/s）。
  * @param[in] dt 距离上一控制周期的时间间隔（s）。
  * @param[in,out] io_target 当前最近路径点游标（单调前移，到达终点时置为 path->count）。
  * @param[in] check_segment 足迹碰撞检查回调，可为 NULL。
@@ -92,7 +96,7 @@ bool NavTracker_AtGoal(const NavPath *path, const NavVelocityProfile *profile,
  * @param[out] out 本周期输出指令与状态。
  */
 void NavTracker_Step(NavTracker *tracker, const NavPath *path,
-                     const NavVelocityProfile *profile, Pose pose, float dt,
+                     const NavVelocityProfile *profile, Pose pose, float measured_v, float dt,
                      unsigned *io_target, NavTrackSegmentCheck check_segment,
                      void *check_ctx, const NavTrackerConfig *cfg,
                      NavTrackOutput *out);

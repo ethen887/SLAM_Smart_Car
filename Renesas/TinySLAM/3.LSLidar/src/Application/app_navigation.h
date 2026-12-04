@@ -13,9 +13,10 @@ typedef enum {
     NAV_PLANNING,   /**< 底盘制动，等待或正在计算 NavFn 路径。 */
     NAV_READY,      /**< 已收到预览确认，等待手柄 START。 */
     NAV_RUNNING,    /**< 正在跟踪已预览的路径。 */
-    NAV_STOPPED,    /**< 任务终止并保持制动。 */
+    NAV_STOPPED,    /**< 收到停止指令，任务已终止并保持制动。 */
     NAV_DONE,       /**< 到达目标并保持制动。 */
-    NAV_ERROR,      /**< 规划或跟踪失败，保持制动。 */
+    NAV_ERROR,      /**< 发车前规划失败，保持制动。 */
+    NAV_RECOVERING, /**< 任务仍有效，制动等待反馈或规划出安全通路。 */
     NAV_PREVIEW = 8 /**< 路径已生成，等待上位机收到并显示。 */
 } NavigationState;
 
@@ -23,7 +24,8 @@ typedef enum {
 typedef enum {
     NAV_OK = 0, NAV_BAD_STATE = 1, NAV_NO_POSE = 2, NAV_FULL = 3,
     NAV_OBSTACLE = 5, NAV_START_MOVED = 6, NAV_TRANSPORT = 7,
-    NAV_BOUNDARY = 8, NAV_NO_ROUTE = 9, NAV_PLAN_FAILED = 10
+    NAV_BOUNDARY = 8, NAV_NO_ROUTE = 9, NAV_PLAN_FAILED = 10,
+    NAV_ODOM_STALE = 11, NAV_ODOM_SPEED_UNAVAILABLE = 12, NAV_WAIT_STILL = 13
 } NavigationError;
 
 extern volatile NavigationState g_navigation_state; /**< 当前任务状态。 */
@@ -42,9 +44,8 @@ void App_Navigation_Init(void);
  * @brief 处理 STM32 发来的 START 按下事件，重复帧只处理一次。
  * @param[in] press_id STM32 侧本次上电期间递增的按下序号。
  * @param[in] timestamp_ms STM32 确认按下的时刻，单位为毫秒。
- * @note 不依赖 USB 连接与上位机预览确认：只要存在已生成的有效路径
- *       （NAV_PREVIEW / NAV_READY / NAV_STOPPED），按下即启动或继续运行；
- *       运行中按下则停止并保持制动；无路径或已结束时忽略并保持当前状态。
+ * @note 已提交终点后按一次即授权发车，规划未完成时先等待。
+ *       运行和恢复过程都由板端负责；停止后需要提交新导航任务才能再次发车。
  */
 void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms);
 

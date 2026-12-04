@@ -14,8 +14,8 @@
 void NavVelocityProfile_DefaultConfig(NavVelocityProfileConfig *cfg)
 {
     if (!cfg) return;
-    cfg->max_linear_vel_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
-    cfg->min_linear_vel_mps = 0.08f;
+    cfg->max_linear_vel_mps = NAV_DEFAULT_CRUISE_LINEAR_MPS;
+    cfg->min_linear_vel_mps = NAV_DEFAULT_PASSAGE_LINEAR_MPS;
     cfg->max_angular_vel_rps = 2.00f;
     cfg->wheel_track_m = 0.15f;
     cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
@@ -148,12 +148,13 @@ bool NavVelocityProfile_Build(const NavPath *path, const NavCostmap *costmap,
                     float ratio = (float)((int)cost - (int)local_cfg.cost_slowdown_start) / cost_span;
                     if (ratio > 1.0f) ratio = 1.0f;
                     float factor = 1.0f - ratio * (1.0f - local_cfg.cost_slowdown_gain);
-                    v *= factor;
+                    /* 侧向净空单独限速，避免与已经生效的曲率限速相乘。 */
+                    const float clearance_cap = fmaxf(local_cfg.min_linear_vel_mps,
+                                                       local_cfg.max_linear_vel_mps * factor);
+                    v = fminf(v, clearance_cap);
                 }
             }
         }
-        if (v < local_cfg.min_linear_vel_mps) v = local_cfg.min_linear_vel_mps;
-        if (v > local_cfg.max_linear_vel_mps) v = local_cfg.max_linear_vel_mps;
         out->v_limit[i] = v;
     }
 

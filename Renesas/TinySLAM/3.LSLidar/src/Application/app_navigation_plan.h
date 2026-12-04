@@ -24,7 +24,7 @@ typedef enum {
 /** @brief 初始化或完全复位滚动局部动态代价图。 */
 void App_NavigationPlan_ResetLocalMap(void);
 
-/** @brief 仅清空局部动态障碍记录，保留静态投影。 */
+/** @brief 清空局部实时障碍和空闲观测，保留静态地图。 */
 void App_NavigationPlan_ClearLocalDynamic(void);
 
 /** @brief 随当前位姿滚动局部窗口并刷新局部动态/静态融合代价。 */
@@ -33,7 +33,7 @@ void App_NavigationPlan_SyncLocalMap(Pose pose, uint32_t now_ms, bool force_stat
 /** @brief 累积实时雷达射线，控制周期通过 SyncLocalMap 统一刷新膨胀代价。 */
 void App_NavigationPlan_OnLidarRays(Pose pose, const Ray *rays, int count, uint32_t now_ms);
 
-/** @brief 查询世界坐标 (x, y) 处的静态∪动态融合代价值（0~255）。 */
+/** @brief 查询世界坐标 (x, y) 处静态地图和实时观测的融合代价（0~255）。 */
 uint8_t App_NavigationPlan_QueryFusedCost(float x, float y);
 
 /** @brief 查询世界坐标 (x, y) 处的纯动态障碍代价值（0~255）。 */
@@ -59,10 +59,10 @@ NavFootprint App_NavigationPlan_CheckSegment(float x, float y, float to_x, float
 NavPlanResult App_NavigationPlan_Create(float x, float y, NavPath *path);
 
 /**
- * @brief 从当前车体位姿执行全局规划；include_local 为 true 时叠加当前局部动态障碍用于避障重规划。
+ * @brief 从当前车体位姿执行全局规划，可融合局部实时障碍和空闲观测。
  * @param[in] x 目标横坐标，单位为米。
  * @param[in] y 目标纵坐标，单位为米。
- * @param[in] include_local 是否将局部动态代价层叠加到 NavFn 代价图与平滑足迹校验中。
+ * @param[in] include_local 是否在 NavFn 代价图与足迹校验中使用实时观测。
  * @param[out] path 生成的平滑路径及同步更新的 g_nav_profile。
  * @return 规划结果。
  */

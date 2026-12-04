@@ -129,6 +129,8 @@ void new_thread0_entry(void *pvParameters)
             }
         }
 
+        // 激光匹配期间 DMA 仍在接收底盘反馈。控制前把这批新帧也纳入位姿历史。
+        Stm32_Data_Process(stm32_data_snapshot());
         // 视觉先跑、导航后跑，避免导航在切到视觉的周期多压制一次制动
         App_Vision_Poll();
         App_Navigation_Poll();

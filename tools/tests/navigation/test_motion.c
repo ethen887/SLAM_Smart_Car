@@ -32,7 +32,10 @@ int main(void) {
     send(1,1.2f,0); App_NavigationMotion_Update(); assert(right==last_right);
     send(1,0,5.0f); App_NavigationMotion_Update(); assert(right==last_right);
     send(2,0,0); App_NavigationMotion_Update(); assert(brakes==2);
-    send(1,NAN,0); App_NavigationMotion_Update(); assert(brakes==3);
+    send(1,-.18f,0); assert(App_NavigationMotion_Update());
+    assert(fabsf(left+6.0f)<.001f && fabsf(right+6.0f)<.001f && brakes==2);
+    send(2,0,0); App_NavigationMotion_Update(); assert(brakes==3);
+    send(1,NAN,0); App_NavigationMotion_Update(); assert(brakes==4);
     assert(g_navigation_motion_timeout_cycles==1);
     send(0,0,0); assert(!App_NavigationMotion_Update());
     puts("STM32 navigation motion watchdog/mailbox tests passed");

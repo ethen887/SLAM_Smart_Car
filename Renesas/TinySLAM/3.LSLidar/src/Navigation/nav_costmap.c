@@ -111,7 +111,8 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
         config->inflation_radius_m < config->inscribed_radius_m ||
         !isfinite(config->cost_scaling_factor) || config->cost_scaling_factor < 0) return false;
 
-    size_t count = (size_t)grid.width * (size_t)grid.height;
+    const size_t width = (size_t)grid.width;
+    size_t count = width * (size_t)grid.height;
     if (cost_capacity < count) return false;
     double radius = ceil((double)config->inflation_radius_m / grid.resolution);
     if (radius > MAX_GRID_SIDE) return false;
@@ -125,7 +126,13 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
     for (size_t i = 0; i < count; ++i) {
         const Cell *cell = &map->cells[i];
         if (!cell->observed || !isfinite(cell->log_odds)) costs[i] = NAV_COST_UNKNOWN;
-        else costs[i] = cell->log_odds >= config->occupied_log_odds ? NAV_COST_LETHAL : NAV_COST_FREE;
+        else if (cell->log_odds >= config->occupied_log_odds &&
+                 (!config->is_cleared ||
+                  !config->is_cleared((int)(i % width), (int)(i / width), config->clear_ctx))) {
+            costs[i] = NAV_COST_LETHAL;
+        } else {
+            costs[i] = NAV_COST_FREE;
+        }
     }
 
     if (radius > 0) {

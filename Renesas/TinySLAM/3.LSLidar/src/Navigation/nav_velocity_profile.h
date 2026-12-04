@@ -9,6 +9,12 @@
 
 /* STM32 接收的线速度上限，也是轮半径为 0.03 m 时的单轮线速度上限（35 rad/s）。 */
 #define NAV_CHASSIS_MAX_LINEAR_MPS 1.05f
+#define NAV_DEFAULT_CRUISE_LINEAR_MPS 0.65f /**< 实车制动距离标定前的自动导航巡航上限。 */
+#define NAV_DEFAULT_PASSAGE_LINEAR_MPS 0.14f /**< 沿用局部避障低速档作为可通行路段的起步目标。 */
+#define NAV_BRAKE_DECEL_MPS2 0.40f  /**< 实车标定前，估算停车距离采用的减速度。 */
+#define NAV_BRAKE_REACTION_S 0.22f  /**< 感知与驱动延迟的预留时间。 */
+#define NAV_BRAKE_MARGIN_M 0.10f    /**< 停稳后车体足迹与障碍之间的距离预留。 */
+#define NAV_BRAKE_LOOKAHEAD_M 1.50f /**< 圆弧停车检查的最大范围。 */
 #include "nav_path.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -16,7 +22,7 @@
 /** @brief 离线速度曲线生成参数（对应差速底盘动力学与安全裕度）。 */
 typedef struct {
     float max_linear_vel_mps;     /**< 直道巡航最大线速度（m/s）。 */
-    float min_linear_vel_mps;     /**< 非终点路段允许的最低通行速度（m/s）。 */
+    float min_linear_vel_mps;     /**< 起步参考速度，也是软代价限速的下限（m/s）。 */
     float max_angular_vel_rps;    /**< 最大角速度约束（rad/s）。 */
     float wheel_track_m;          /**< 左右驱动轮距（m），用于单轮极速耦合约束。 */
     float max_wheel_linear_mps;   /**< 单轮线速度上限（m/s），满足 |v|+0.5*L*|w| <= max_wheel。 */

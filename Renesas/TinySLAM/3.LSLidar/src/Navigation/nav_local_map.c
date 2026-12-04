@@ -7,6 +7,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+enum {
+    RECENT_HIT_TIMEOUT_MS = 250,
+    STATIC_CLEAR_CONFIRMATIONS = 3,
+    STATIC_CLEAR_INTERVAL_MS = 80,
+    STATIC_CLEAR_TIMEOUT_MS = 3000
+};
+
 void NavLocalMap_DefaultConfig(NavLocalMapConfig *cfg)
 {
     if (!cfg) return;
@@ -105,10 +112,7 @@ static void shift_dynamic_window(NavLocalMap *lm, int dx, int dy)
 {
     if (dx == 0 && dy == 0) return;
     if (abs(dx) >= NAV_LOCAL_MAP_SIZE || abs(dy) >= NAV_LOCAL_MAP_SIZE) {
-        memset(lm->hit_conf, 0, sizeof(lm->hit_conf));
-        memset(lm->last_hit_ms, 0, sizeof(lm->last_hit_ms));
-        memset(lm->dyn_cost, 0, sizeof(lm->dyn_cost));
-        lm->dyn_dirty = false;
+        NavLocalMap_ClearDynamic(lm);
         return;
     }
 
@@ -124,7 +128,7 @@ static void shift_dynamic_window(NavLocalMap *lm, int dx, int dy)
         const int nbase = ny * NAV_LOCAL_MAP_SIZE;
         if (oy < 0 || oy >= NAV_LOCAL_MAP_SIZE) {
             memset(&lm->hit_conf[nbase], 0, NAV_LOCAL_MAP_SIZE);
-            memset(&lm->last_hit_ms[nbase], 0, (size_t)NAV_LOCAL_MAP_SIZE * sizeof(uint16_t));
+            memset(&lm->clear_count[nbase], 0, NAV_LOCAL_MAP_SIZE);
             continue;
         }
         const int obase = oy * NAV_LOCAL_MAP_SIZE;
@@ -133,9 +137,11 @@ static void shift_dynamic_window(NavLocalMap *lm, int dx, int dy)
             if (ox >= 0 && ox < NAV_LOCAL_MAP_SIZE) {
                 lm->hit_conf[nbase + nx] = lm->hit_conf[obase + ox];
                 lm->last_hit_ms[nbase + nx] = lm->last_hit_ms[obase + ox];
+                lm->clear_count[nbase + nx] = lm->clear_count[obase + ox];
+                lm->last_clear_ms[nbase + nx] = lm->last_clear_ms[obase + ox];
             } else {
                 lm->hit_conf[nbase + nx] = 0U;
-                lm->last_hit_ms[nbase + nx] = 0U;
+                lm->clear_count[nbase + nx] = 0U;
             }
         }
     }
@@ -180,11 +186,9 @@ void NavLocalMap_Reset(NavLocalMap *lm)
     lm->origin_gx = 0;
     lm->origin_gy = 0;
     lm->has_origin = false;
-    lm->dyn_dirty = false;
     lm->last_rebuild_ms = 0U;
-    memset(lm->hit_conf, 0, sizeof(lm->hit_conf));
-    memset(lm->last_hit_ms, 0, sizeof(lm->last_hit_ms));
-    memset(lm->dyn_cost, 0, sizeof(lm->dyn_cost));
+    NavLocalMap_ClearDynamic(lm);
+    lm->static_dirty = false;
     memset(lm->static_cost, 0, sizeof(lm->static_cost));
 }
 
@@ -193,39 +197,27 @@ void NavLocalMap_ClearDynamic(NavLocalMap *lm)
     if (!lm || !lm->initialized) return;
     memset(lm->hit_conf, 0, sizeof(lm->hit_conf));
     memset(lm->last_hit_ms, 0, sizeof(lm->last_hit_ms));
+    memset(lm->clear_count, 0, sizeof(lm->clear_count));
+    memset(lm->last_clear_ms, 0, sizeof(lm->last_clear_ms));
     memset(lm->dyn_cost, 0, sizeof(lm->dyn_cost));
     lm->dyn_dirty = false;
+    lm->static_dirty = lm->has_origin;
 }
 
-void NavLocalMap_SyncStatic(NavLocalMap *lm, Pose pose,
-                            NavLocalStaticQueryFn query, void *ctx, bool force_full)
+bool NavLocalMap_IsStaticCleared(const NavLocalMap *lm, int gx, int gy)
 {
-    if (!lm || !lm->initialized || !isfinite(pose.x) || !isfinite(pose.y)) return;
+    if (!lm || !lm->initialized || !lm->has_origin) return false;
+    const int lx = gx - lm->origin_gx, ly = gy - lm->origin_gy;
+    return lx >= 0 && lx < NAV_LOCAL_MAP_SIZE && ly >= 0 && ly < NAV_LOCAL_MAP_SIZE &&
+           lm->clear_count[ly * NAV_LOCAL_MAP_SIZE + lx] >= STATIC_CLEAR_CONFIRMATIONS;
+}
 
-    const int robot_gx = (int)floorf((pose.x - lm->global_origin_x) / lm->cfg.resolution);
-    const int robot_gy = (int)floorf((pose.y - lm->global_origin_y) / lm->cfg.resolution);
-    const int target_gx = robot_gx - (NAV_LOCAL_MAP_SIZE / 2);
-    const int target_gy = robot_gy - (NAV_LOCAL_MAP_SIZE / 2);
-
-    const bool recenter = !lm->has_origin ||
-                          abs(target_gx - lm->origin_gx) >= lm->cfg.recenter_cells ||
-                          abs(target_gy - lm->origin_gy) >= lm->cfg.recenter_cells;
-    if (!recenter && !force_full) return;
-
-    if (lm->has_origin && recenter) {
-        shift_dynamic_window(lm, target_gx - lm->origin_gx, target_gy - lm->origin_gy);
-    } else if (!lm->has_origin) {
-        NavLocalMap_ClearDynamic(lm);
-    }
-
-    if (recenter) {
-        lm->origin_gx = target_gx;
-        lm->origin_gy = target_gy;
-    }
-    lm->has_origin = true;
-    lm->dyn_dirty = true;
-
+static void rebuild_static_cost(NavLocalMap *lm)
+{
+    lm->static_dirty = false;
     memset(lm->static_cost, NAV_COST_FREE, sizeof(lm->static_cost));
+    const NavLocalStaticQueryFn query = lm->static_query;
+    void *const ctx = lm->static_ctx;
     if (!query) return;
 
     /* 1. 标出局部窗口内越界格（保持 UNKNOWN，不被膨胀覆盖）。 */
@@ -244,14 +236,63 @@ void NavLocalMap_SyncStatic(NavLocalMap *lm, Pose pose,
     for (int ly = -pad; ly < NAV_LOCAL_MAP_SIZE + pad; ++ly) {
         const int gy = lm->origin_gy + ly;
         for (int lx = -pad; lx < NAV_LOCAL_MAP_SIZE + pad; ++lx) {
-            if (query(lm->origin_gx + lx, gy, ctx) == NAV_LOCAL_STATIC_OCCUPIED) {
+            const int gx = lm->origin_gx + lx;
+            if (query(gx, gy, ctx) == NAV_LOCAL_STATIC_OCCUPIED &&
+                !NavLocalMap_IsStaticCleared(lm, gx, gy)) {
                 stamp_kernel(lm->static_cost, lx, ly, lm, true);
             }
         }
     }
 }
 
-static void raytrace_clear(NavLocalMap *lm, int x0, int y0, int x1, int y1)
+void NavLocalMap_SyncStatic(NavLocalMap *lm, Pose pose,
+                            NavLocalStaticQueryFn query, void *ctx, bool force_full)
+{
+    if (!lm || !lm->initialized || !isfinite(pose.x) || !isfinite(pose.y)) return;
+
+    const int robot_gx = (int)floorf((pose.x - lm->global_origin_x) / lm->cfg.resolution);
+    const int robot_gy = (int)floorf((pose.y - lm->global_origin_y) / lm->cfg.resolution);
+    const int target_gx = robot_gx - (NAV_LOCAL_MAP_SIZE / 2);
+    const int target_gy = robot_gy - (NAV_LOCAL_MAP_SIZE / 2);
+    const bool recenter = !lm->has_origin ||
+                          abs(target_gx - lm->origin_gx) >= lm->cfg.recenter_cells ||
+                          abs(target_gy - lm->origin_gy) >= lm->cfg.recenter_cells;
+    if (!recenter && !force_full) return;
+
+    if (lm->has_origin && recenter) {
+        shift_dynamic_window(lm, target_gx - lm->origin_gx, target_gy - lm->origin_gy);
+    }
+    if (recenter) {
+        lm->origin_gx = target_gx;
+        lm->origin_gy = target_gy;
+    }
+    lm->has_origin = true;
+    lm->dyn_dirty = true;
+    lm->static_query = query;
+    lm->static_ctx = ctx;
+    rebuild_static_cost(lm);
+}
+
+static void observe_static_clear(NavLocalMap *lm, int lx, int ly, int idx, uint16_t now_ms)
+{
+    uint8_t *count = &lm->clear_count[idx];
+    if (!lm->static_query || (*count == 0U && lm->static_cost[idx] < NAV_COST_INSCRIBED) ||
+        lm->static_query(lm->origin_gx + lx, lm->origin_gy + ly, lm->static_ctx) !=
+            NAV_LOCAL_STATIC_OCCUPIED) return;
+
+    const uint16_t age = (uint16_t)(now_ms - lm->last_clear_ms[idx]);
+    if (*count > 0U && age < STATIC_CLEAR_INTERVAL_MS) return;
+    if (age >= STATIC_CLEAR_TIMEOUT_MS) {
+        if (*count >= STATIC_CLEAR_CONFIRMATIONS) lm->static_dirty = true;
+        *count = 0U;
+    }
+    lm->last_clear_ms[idx] = now_ms;
+    if (*count < STATIC_CLEAR_CONFIRMATIONS && ++*count == STATIC_CLEAR_CONFIRMATIONS) {
+        lm->static_dirty = true;
+    }
+}
+
+static void raytrace_clear(NavLocalMap *lm, int x0, int y0, int x1, int y1, uint16_t now_ms)
 {
     int dx = abs(x1 - x0);
     int sx = (x0 < x1) ? 1 : -1;
@@ -263,7 +304,9 @@ static void raytrace_clear(NavLocalMap *lm, int x0, int y0, int x1, int y1)
     for (int steps = 0; steps <= 2 * NAV_LOCAL_MAP_SIZE; ++steps) {
         if (x0 >= 0 && x0 < NAV_LOCAL_MAP_SIZE && y0 >= 0 && y0 < NAV_LOCAL_MAP_SIZE) {
             const int idx = y0 * NAV_LOCAL_MAP_SIZE + x0;
-            if (lm->hit_conf[idx] > 0U) {
+            observe_static_clear(lm, x0, y0, idx, now_ms);
+            if (lm->hit_conf[idx] > 0U &&
+                (uint16_t)(now_ms - lm->last_hit_ms[idx]) >= RECENT_HIT_TIMEOUT_MS) {
                 lm->hit_conf[idx] = (lm->hit_conf[idx] > dec) ? (uint8_t)(lm->hit_conf[idx] - dec) : 0U;
                 lm->dyn_dirty = true;
             }
@@ -307,13 +350,15 @@ void NavLocalMap_UpdateRays(NavLocalMap *lm, Pose pose, const Ray *rays, int cou
                                       lm->global_origin_y, res, lm->origin_gy);
             const int ex = local_cell(pose.x + clear_dist * ca, lm->global_origin_x, res, lm->origin_gx);
             const int ey = local_cell(pose.y + clear_dist * sa, lm->global_origin_y, res, lm->origin_gy);
-            raytrace_clear(lm, sx, sy, ex, ey);
+            raytrace_clear(lm, sx, sy, ex, ey, ts16);
         }
 
         if (rays[i].hit != 0 && dist <= lm->cfg.max_range_m) {
             int hx, hy;
             if (world_to_local(lm, pose.x + dist * ca, pose.y + dist * sa, &hx, &hy)) {
                 const int idx = hy * NAV_LOCAL_MAP_SIZE + hx;
+                if (lm->clear_count[idx] >= STATIC_CLEAR_CONFIRMATIONS) lm->static_dirty = true;
+                lm->clear_count[idx] = 0U;
                 const unsigned sum = (unsigned)lm->hit_conf[idx] + (unsigned)lm->cfg.hit_increment;
                 lm->hit_conf[idx] = (sum > 255U) ? 255U : (uint8_t)sum;
                 lm->last_hit_ms[idx] = ts16;
@@ -326,10 +371,19 @@ void NavLocalMap_UpdateRays(NavLocalMap *lm, Pose pose, const Ray *rays, int cou
 void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms)
 {
     if (!lm || !lm->initialized || !lm->has_origin) return;
-    if (!lm->dyn_dirty && (uint32_t)(now_ms - lm->last_rebuild_ms) < 100U) return;
+    if (!lm->dyn_dirty && !lm->static_dirty && (uint32_t)(now_ms - lm->last_rebuild_ms) < 100U) return;
 
     memset(lm->dyn_cost, NAV_COST_FREE, sizeof(lm->dyn_cost));
     const uint16_t ts16 = (uint16_t)now_ms;
+
+    for (int idx = 0; idx < NAV_LOCAL_MAP_CELLS; ++idx) {
+        if (lm->clear_count[idx] > 0U &&
+            (uint16_t)(ts16 - lm->last_clear_ms[idx]) >= STATIC_CLEAR_TIMEOUT_MS) {
+            if (lm->clear_count[idx] >= STATIC_CLEAR_CONFIRMATIONS) lm->static_dirty = true;
+            lm->clear_count[idx] = 0U;
+        }
+    }
+    if (lm->static_dirty) rebuild_static_cost(lm);
 
     for (int ly = 0; ly < NAV_LOCAL_MAP_SIZE; ++ly) {
         const int base = ly * NAV_LOCAL_MAP_SIZE;
@@ -343,7 +397,9 @@ void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms)
                 continue;
             }
             /* 静态障碍中心已由静态层膨胀，复测同一格无需触发动态绕行。 */
-            if (conf >= lm->cfg.confirm_threshold && lm->static_cost[idx] < NAV_COST_LETHAL) {
+            /* 首次命中立即影响制动，只有重复命中才保留较长的遮挡记忆。 */
+            if ((age < RECENT_HIT_TIMEOUT_MS || conf >= lm->cfg.confirm_threshold) &&
+                lm->static_cost[idx] < NAV_COST_LETHAL) {
                 stamp_kernel(lm->dyn_cost, lx, ly, lm, false);
             }
         }

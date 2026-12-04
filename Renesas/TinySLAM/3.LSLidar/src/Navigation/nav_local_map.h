@@ -1,8 +1,7 @@
 /**
  * @file nav_local_map.h
- * @brief 以车体为中心的滚动局部动态障碍代价地图（纯 C99、零动态分配）。
- * @details 独立于冻结的静态 SLAM 地图运行，结合射线清除、时间衰减、连击去噪
- *          与局部膨胀，实现静态层 ∪ 动态层的 O(1) 融合代价查询。
+ * @brief 以车体为中心的滚动局部代价地图（纯 C99、零动态分配）。
+ * @details 在冻结的 SLAM 地图上临时叠加新增障碍和经雷达确认的空闲证据。
  */
 #ifndef NAV_LOCAL_MAP_H
 #define NAV_LOCAL_MAP_H
@@ -51,7 +50,7 @@ typedef struct {
     int recenter_cells;         /**< 触发局部窗口随车滚动平移的步长（格）。 */
 } NavLocalMapConfig;
 
-/** @brief 滚动局部动态代价地图运行时对象（约 51 KB，由调用方静态持有）。 */
+/** @brief 滚动局部代价地图运行时对象，由调用方静态持有。 */
 typedef struct {
     NavLocalMapConfig cfg;
     float global_origin_x;
@@ -61,11 +60,16 @@ typedef struct {
     bool initialized;
     bool has_origin;
     bool dyn_dirty;
+    bool static_dirty;
+    NavLocalStaticQueryFn static_query;
+    void *static_ctx;
     uint32_t last_rebuild_ms;
     int kernel_r;
     uint8_t kernel[(2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1) * (2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1)];
     uint8_t hit_conf[NAV_LOCAL_MAP_CELLS];
     uint16_t last_hit_ms[NAV_LOCAL_MAP_CELLS];
+    uint8_t clear_count[NAV_LOCAL_MAP_CELLS];
+    uint16_t last_clear_ms[NAV_LOCAL_MAP_CELLS];
     uint8_t dyn_cost[NAV_LOCAL_MAP_CELLS];
     uint8_t static_cost[NAV_LOCAL_MAP_CELLS];
 } NavLocalMap;
@@ -94,7 +98,7 @@ bool NavLocalMap_Init(NavLocalMap *lm, float global_origin_x, float global_origi
 void NavLocalMap_Reset(NavLocalMap *lm);
 
 /**
- * @brief 仅清除动态障碍证据与动态代价缓存，保留窗口静态代价。
+ * @brief 清除实时命中与空闲证据，恢复窗口的原始静态障碍。
  * @param[in,out] lm 局部地图实例。
  */
 void NavLocalMap_ClearDynamic(NavLocalMap *lm);
@@ -126,6 +130,9 @@ void NavLocalMap_UpdateRays(NavLocalMap *lm, Pose pose, const Ray *rays, int cou
  * @param[in] now_ms 当前毫秒时间戳。
  */
 void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms);
+
+/** @brief 查询与全局地图对齐的栅格是否已被实时雷达确认为空闲。 */
+bool NavLocalMap_IsStaticCleared(const NavLocalMap *lm, int gx, int gy);
 
 /**
  * @brief 查询世界坐标 (x, y) 处的纯动态膨胀代价值。
