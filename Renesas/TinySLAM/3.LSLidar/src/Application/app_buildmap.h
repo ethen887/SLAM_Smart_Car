@@ -111,7 +111,8 @@ bool App_BuildMap_GetRobotPose(Pose *pose);
 
 /** @brief 导航位姿可信；若 confirmed_after_us 非零，另要求该时刻后的激光匹配已被采纳。 */
 bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us);
-bool App_BuildMap_NavigationFixRecent(uint64_t now_us, uint64_t max_age_us);
+/** @brief 新鲜雷达连续否定当前地图位姿，可触发自主重定位。 */
+bool App_BuildMap_NavigationPoseContradicted(uint64_t now_us);
 void App_BuildMap_SetNavRecoveryMode(void);
 
 /**

@@ -370,7 +370,7 @@ static void test_unconfirmed_localization_brakes(void)
     for (unsigned i = 0; i < 50; ++i) {
         App_NavigationPlan_OnLidarRays(robot, &clear, 1, (uint32_t)(clock_us / 1000U));
         step();
-        assert(g_navigation_state == NAV_RECOVERING && mode_out == 2);
+        assert(g_navigation_state == NAV_RUNNING && mode_out == 2);
     }
     assert(g_navigation_error == NAV_LOCALIZATION_UNCERTAIN && g_navigation_replans == 0U);
     App_BuildMap_SetSlamEnabled(false);
@@ -1354,9 +1354,8 @@ static void feed_room_scan(float yaw_error, float obstacle_x)
     }
 }
 
-static void test_short_localization_loss_at_blocked_start(void)
+static void ready_in_mapped_room(float goal_x, float goal_y, uint8_t seq)
 {
-    const float obstacle_x = 0.28f, goal_x = 2.55f;
     robot = (Pose){0};
     App_BuildMap_Init();
     App_BuildMap_SetSlamEnabled(true);
@@ -1366,13 +1365,19 @@ static void test_short_localization_loss_at_blocked_start(void)
         feed_room_scan(0.0f, NAN);
     }
     App_BuildMap_SetLocalizationMode(true);
-    command(NAV_USB_PLAN, 30, goal_x, 0.0f, false);
+    command(NAV_USB_PLAN, seq, goal_x, goal_y, false);
     for (unsigned i = 0; i < 40U && g_navigation_state == NAV_PLANNING; ++i) step();
     assert(g_navigation_state == NAV_PREVIEW);
-    command(NAV_USB_PATH_RECEIVED, 30, 0.0f, 0.0f, false);
+    command(NAV_USB_PATH_RECEIVED, seq, 0.0f, 0.0f, false);
     assert(g_navigation_state == NAV_READY);
     feed_room_scan(0.0f, NAN);
     assert(App_BuildMap_NavigationPoseReliable(clock_us, 0U));
+}
+
+static void test_unconfirmed_start_detours_offline(void)
+{
+    const float obstacle_x = 0.28f;
+    ready_in_mapped_room(2.55f, 0.0f, 30);
     for (unsigned i = 0; i < 12U && App_BuildMap_NavigationPoseReliable(clock_us, 0U); ++i) {
         advance_chassis();
         feed_room_scan(0.23f, NAN);
@@ -1382,9 +1387,8 @@ static void test_short_localization_loss_at_blocked_start(void)
 
     connected = false;
     App_Navigation_OnRemoteStart(81, 2100);
-    assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_LOCALIZATION_COASTING);
+    assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_OK);
     App_BuildMap_SetNavLiveUpdateMode(true);
-    bool moving_around_obstacle = false;
     for (unsigned i = 0; i < 30U; ++i) {
         advance_chassis();
         const uint32_t now_ms = (uint32_t)(clock_us / 1000U);
@@ -1392,12 +1396,10 @@ static void test_short_localization_loss_at_blocked_start(void)
         feed_obstacle_bar(robot, obstacle_x, 0.0f, 0.0f, 0.04f, now_ms);
         feed_obstacle_bar(robot, obstacle_x, 0.08f, 0.0f, 0.04f, now_ms);
         App_Navigation_Poll();
-        assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_LOCALIZATION_COASTING);
-        assert(velocity >= 0.0f && velocity <= 0.35f && fabsf(angular) <= 1.0f);
+        assert(g_navigation_state == NAV_RUNNING || g_navigation_state == NAV_RECOVERING);
+        assert(g_navigation_error != NAV_LOCALIZATION_UNCERTAIN);
         assert(hypotf(robot.x - obstacle_x, fmaxf(0.0f, fabsf(robot.y) - 0.15f)) >= NAV_BODY_RADIUS_M);
-        if (g_navigation_avoid_mode == NAV_AVOID_DETOUR && velocity > 0.0f) moving_around_obstacle = true;
     }
-    assert(moving_around_obstacle && fabsf(robot.y) > 0.01f);
 
     peak_velocity = 0.0f;
     bool passed = false;
@@ -1416,9 +1418,9 @@ static void test_short_localization_loss_at_blocked_start(void)
         const float dy = fmaxf(0.0f, fabsf(robot.y) - 0.15f);
         assert(hypotf(dx, dy) >= NAV_BODY_RADIUS_M);
         if (robot.x > obstacle_x + NAV_BODY_RADIUS_M) passed = true;
-        if (briefly_lost && g_navigation_error == NAV_LOCALIZATION_COASTING && velocity > 0.0f) {
-            assert(velocity <= 0.35f && fabsf(angular) <= 1.0f);
-            moved_during_second_loss = true;
+        if (briefly_lost && !App_BuildMap_NavigationPoseReliable(clock_us, 0U)) {
+            assert(g_navigation_error != NAV_LOCALIZATION_UNCERTAIN);
+            if (mode_out == 1U && velocity > 0.0f) moved_during_second_loss = true;
         }
     }
     assert(passed && moved_during_second_loss && peak_velocity > 0.50f);
@@ -1427,98 +1429,102 @@ static void test_short_localization_loss_at_blocked_start(void)
     App_BuildMap_SetSlamEnabled(false);
 }
 
-static void test_localization_recovers_without_operator(void)
+static void test_navigation_continues_through_localization_loss(void)
 {
-    robot = (Pose){0};
-    App_BuildMap_Init();
-    App_BuildMap_SetSlamEnabled(true);
-    App_BuildMap_SetLocalizationMode(false);
-    App_Navigation_Init();
-    for (unsigned i = 0; i < 10U; ++i) {
-        step();
-        feed_room_scan(0.0f, NAN);
-    }
-    App_BuildMap_SetLocalizationMode(true);
-    command(NAV_USB_PLAN, 29, 1.85f, 0.0f, false);
-    for (unsigned i = 0; i < 40U && g_navigation_state == NAV_PLANNING; ++i) step();
-    assert(g_navigation_state == NAV_PREVIEW);
-    command(NAV_USB_PATH_RECEIVED, 29, 0.0f, 0.0f, false);
-    assert(g_navigation_state == NAV_READY);
-    feed_room_scan(0.0f, NAN);
+    const float goal_x = 2.55f, goal_y = 0.70f;
+    ready_in_mapped_room(goal_x, goal_y, 29);
     App_Navigation_OnRemoteStart(80, 2000);
     assert(g_navigation_state == NAV_RUNNING);
     connected = false;
     App_BuildMap_SetNavLiveUpdateMode(true);
-    for (unsigned i = 0; i < 30U && robot.x < 0.30f; ++i) {
+    for (unsigned i = 0; i < 40U && robot.x < 0.30f; ++i) {
         advance_chassis();
         feed_room_scan(0.0f, NAN);
         App_Navigation_Poll();
     }
-    assert(robot.x >= 0.15f && mode_out == 1);
-    bool saw_coasting = false;
-    for (unsigned i = 0; i < 8U && g_navigation_state == NAV_RUNNING; ++i) {
-        advance_chassis();
-        feed_room_scan(0.23f, NAN);
-        App_Navigation_Poll();
-        if (g_navigation_error == NAV_LOCALIZATION_COASTING) {
-            saw_coasting = true;
-            assert(velocity >= 0.0f && velocity <= 0.35f && fabsf(angular) <= 1.0f);
-        }
-    }
-    assert(saw_coasting && g_navigation_state == NAV_RUNNING);
-    for (unsigned i = 0; i < 6U; ++i) {
-        advance_chassis();
-        feed_room_scan(0.0f, NAN);
-        App_Navigation_Poll();
-        assert(g_navigation_state == NAV_RUNNING && mode_out == 1);
-    }
-    assert(g_navigation_error == NAV_OK);
+    assert(robot.x >= 0.25f && mode_out == 1U && velocity > 0.35f);
+
+    /* 刻意丢失地图匹配，同时保留新鲜的近场雷达和底盘反馈。 */
     for (unsigned i = 0; i < 8U; ++i) {
         advance_chassis();
         feed_room_scan(0.23f, NAN);
         App_Navigation_Poll();
+        assert(g_navigation_state == NAV_RUNNING && mode_out == 1U);
     }
-    assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_LOCALIZATION_COASTING);
-    /* 在无有效整圈定位的情况下跨过短时续行窗口，直到板端自行制动。 */
+    assert(!App_BuildMap_NavigationPoseReliable(clock_us, 0U));
+    peak_velocity = 0.0f;
+    const float start_x = robot.x;
     const Ray clear = {.angle = 0.0f, .distance = 2.0f, .hit = 0};
-    for (unsigned i = 0; i < 55U; ++i) {
-        App_NavigationPlan_OnLidarRays(robot, &clear, 1, (uint32_t)(clock_us / 1000U));
-        step();
-    }
-    assert(g_navigation_state == NAV_RECOVERING && mode_out == 2 && g_navigation_replans == 0U);
-    /* 障碍物留在停稳后的原路上，板端必须通过新雷达扫描定位，并自行绕行。 */
-    const float obstacle_x = robot.x + 0.60f;
-    bool resumed = false, detoured = false;
-    bool drift_injected = false, recovered_after_detour = false;
-    uint64_t stopped_after_detour = 0U;
-    for (unsigned i = 0; i < 300U && g_navigation_state != NAV_DONE; ++i) {
-        if (detoured && !drift_injected && robot.x > obstacle_x + 0.10f) {
-            /* 绕过障碍后模拟底盘航向估计突变，雷达仍观测真实的车身航向。 */
-            odom_yaw_bias = 0.31f;
-            drift_injected = true;
-            App_BuildMap_ResetScanAccum();
-        }
-        if (g_navigation_state == NAV_RECOVERING) App_BuildMap_SetNavRecoveryMode();
-        else App_BuildMap_SetNavLiveUpdateMode(true);
+    for (unsigned i = 0; i < 60U; ++i) {
         advance_chassis();
-        feed_room_scan(0.0f, obstacle_x);
-        App_Navigation_Poll();
-        const float dx = fabsf(robot.x - obstacle_x);
-        const float dy = fabsf(robot.y);
-        assert(hypotf(dx, fmaxf(0.0f, dy - 0.15f)) >= NAV_BODY_RADIUS_M);
-        if (dx < 0.08f && dy > 0.20f) detoured = true;
-        if (g_navigation_replans > 0U && g_navigation_state == NAV_RUNNING && mode_out == 1) resumed = true;
-        if (drift_injected && g_navigation_state == NAV_RECOVERING && stopped_after_detour == 0U) {
-            assert(g_navigation_error == NAV_LOCALIZATION_UNCERTAIN && mode_out == 2);
-            stopped_after_detour = clock_us;
+        if (i == 10U) {
+            ++g_slam_pose_revision; /* 模拟行驶中收到一次地图坐标修正。 */
+            feed_room_scan(0.23f, NAN);
+        } else {
+            App_NavigationPlan_OnLidarRays(robot, &clear, 1, (uint32_t)(clock_us / 1000U));
         }
-        if (stopped_after_detour && g_navigation_state == NAV_RUNNING && mode_out == 1) {
-            if (!recovered_after_detour) assert(clock_us - stopped_after_detour <= 1200000U);
-            recovered_after_detour = true;
+        App_Navigation_Poll();
+        assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_OK && mode_out == 1U);
+    }
+    assert(robot.x - start_x > 0.5f && peak_velocity > 0.50f && g_navigation_replans == 0U);
+
+    for (unsigned i = 0; i < 300U && g_navigation_state != NAV_DONE; ++i) {
+        if (g_navigation_state == NAV_RECOVERING || g_navigation_error == NAV_LOCALIZATION_UNCERTAIN) {
+            App_BuildMap_SetNavRecoveryMode();
+        } else {
+            App_BuildMap_SetNavLiveUpdateMode(true);
+        }
+        advance_chassis();
+        feed_room_scan(0.0f, NAN);
+        App_Navigation_Poll();
+    }
+    assert(g_navigation_state == NAV_DONE && hypotf(robot.x - goal_x, robot.y - goal_y) <= 0.10f);
+    connected = true;
+    App_BuildMap_SetSlamEnabled(false);
+}
+
+static void test_sustained_heading_error_relocalizes_offline(void)
+{
+    const float goal_x = 2.45f;
+    ready_in_mapped_room(goal_x, 0.0f, 31);
+    App_Navigation_OnRemoteStart(82, 2200);
+    assert(g_navigation_state == NAV_RUNNING);
+    connected = false;
+    App_BuildMap_SetNavLiveUpdateMode(true);
+    for (unsigned i = 0U; i < 35U && robot.x < 0.30f; ++i) {
+        advance_chassis();
+        feed_room_scan(0.0f, NAN);
+        App_Navigation_Poll();
+    }
+    assert(robot.x >= 0.25f);
+    odom_yaw_bias = 0.38f;
+    App_BuildMap_ResetScanAccum();
+    for (unsigned i = 0U; i < 80U && g_navigation_state == NAV_RUNNING; ++i) {
+        advance_chassis();
+        feed_room_scan(0.0f, NAN);
+        App_Navigation_Poll();
+    }
+    assert(g_navigation_state == NAV_RECOVERING && mode_out == 2U);
+    assert(g_navigation_error == NAV_LOCALIZATION_UNCERTAIN);
+
+    bool corrected = false;
+    for (unsigned i = 0U; i < 350U && g_navigation_state != NAV_DONE; ++i) {
+        if (g_navigation_state == NAV_RECOVERING || g_navigation_error == NAV_LOCALIZATION_UNCERTAIN) {
+            App_BuildMap_SetNavRecoveryMode();
+        } else {
+            App_BuildMap_SetNavLiveUpdateMode(true);
+        }
+        advance_chassis();
+        feed_room_scan(0.0f, NAN);
+        App_Navigation_Poll();
+        if (g_navigation_state == NAV_RUNNING) {
+            Pose map_pose;
+            assert(App_BuildMap_GetRobotPose(&map_pose));
+            corrected |= fabsf(Slam_NormalizeAngle(map_pose.theta - robot.theta)) < 0.08f;
         }
     }
-    assert(resumed && detoured && recovered_after_detour && g_navigation_replans >= 2U);
-    assert(g_navigation_state == NAV_DONE && hypotf(robot.x - 1.85f, robot.y) <= 0.10f);
+    assert(corrected && g_navigation_replans >= 1U && g_navigation_state == NAV_DONE);
+    assert(hypotf(robot.x - goal_x, robot.y) <= 0.10f);
     odom_yaw_bias = 0.0f;
     connected = true;
     App_BuildMap_SetSlamEnabled(false);
@@ -1690,7 +1696,8 @@ int main(void)
     test_competition_moved_obstacles_and_local_avoid();
     test_speckle_and_tiny_obstacle_filtered();
     test_expanded_map_navigation();
-    test_short_localization_loss_at_blocked_start();
-    test_localization_recovers_without_operator();
+    test_unconfirmed_start_detours_offline();
+    test_navigation_continues_through_localization_loss();
+    test_sustained_heading_error_relocalizes_offline();
     puts("NavFn, USB preview, single-START autonomous recovery and emergency stop tests passed");
 }

@@ -21,14 +21,14 @@
 /** @brief 下发开始命令后延迟该时间再使用视觉数据（微秒）。 */
 #define VISION_START_DELAY_US 300000ULL
 /** @brief 视觉直行的最大线速度（米/秒）。 */
-#define VISION_V_MAX 0.18f
+#define VISION_V_MAX 0.50f
 /** @brief 丢失目标时的原地搜索角速度。 */
 #define VISION_SEARCH_W 0.84f
 
 /** @brief 雷达测距的最远距离（米）。 */
 #define VISION_CLEARANCE_SCAN 0.525f
 /** @brief 车体足迹沿车头方向可前进距离不超过该值即停车（米）。 */
-#define VISION_CLEARANCE_MIN 0.25f
+#define VISION_CLEARANCE_MIN 0.50f
 
 /** @brief 最近一次雷达测得的可前进距离，仅用于调试观察。 */
 float g_vision_clearance = 0.0f;

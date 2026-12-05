@@ -38,7 +38,6 @@ void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg)
     cfg->scan_settle_s = 0.45f;
     cfg->stall_timeout_s = 0.65f;
     cfg->progress_reset_m = 0.60f;
-    cfg->prefer_local_detour = false;
 }
 
 void NavLocalAvoid_Reset(NavLocalAvoid *avoid)
@@ -849,7 +848,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
                 return;
             }
             /* 已请求全局绕路时保持制动，由上层确认停稳和雷达更新后换路。 */
-            if ((!avoid->route_replan || local_cfg.prefer_local_detour) && avoid->replan_cooldown_timer_s <= 0.0f &&
+            if (!avoid->route_replan && avoid->replan_cooldown_timer_s <= 0.0f &&
                 avoid->replan_attempts < local_cfg.max_replan_attempts) {
                 const float scan_blocked_dist = scan_route_blocked
                                                     ? (scan_blocked_s - profile->s_m[nearest])
@@ -915,7 +914,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             return;
         }
         /* 发车即受阻时先比较可达绕路，避免在车头贴近障碍时试探性原地转向。 */
-        if (!local_cfg.prefer_local_detour && route_blocked && !inside_obstacle && speed <= 0.04f &&
+        if (route_blocked && !inside_obstacle && speed <= 0.04f &&
             profile->s_m[nearest] <= 0.10f && avoid->trail_count <= 1U) {
             avoid->mode = NAV_AVOID_SCAN;
             avoid->route_replan = true;

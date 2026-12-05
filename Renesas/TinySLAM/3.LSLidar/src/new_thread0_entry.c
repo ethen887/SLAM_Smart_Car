@@ -116,15 +116,16 @@ void new_thread0_entry(void *pvParameters)
         // 底层解析：
         // - NAV_IDLE：建图态，执行完整 SLAM 建图与关键帧产出；
         // - NAV_RUNNING：导航实时更新态，仅在高置信平稳帧更新主地图中的新旧障碍；
-        // - 其余待机/预览/准备/恢复/视觉态：严格冻结地图（防止弯腰拔 USB 线把人手/腿写进主地图）。
+        // - 避障恢复、终点确认及其他待机态：冻结地图，避免把拔 USB 时的人手/腿写进主地图。
         Stm32_Data_Process(stm32_snapshot);
         bool mapping = (g_navigation_state == NAV_IDLE);
         if (mapping) {
             App_BuildMap_SetLocalizationMode(false);
+        } else if (g_navigation_state == NAV_RECOVERING ||
+                   (g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_LOCALIZATION_UNCERTAIN)) {
+            App_BuildMap_SetNavRecoveryMode();
         } else if (g_navigation_state == NAV_RUNNING) {
             App_BuildMap_SetNavLiveUpdateMode(true);
-        } else if (g_navigation_state == NAV_RECOVERING) {
-            App_BuildMap_SetNavRecoveryMode();
         } else {
             App_BuildMap_SetLocalizationMode(true);
         }

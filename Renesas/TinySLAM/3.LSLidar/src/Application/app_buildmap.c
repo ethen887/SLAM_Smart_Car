@@ -97,6 +97,9 @@ volatile uint32_t g_build_map_obstacle_revision;
 uint32_t g_slam_scans;
 uint32_t g_slam_pose_revision;
 static uint64_t last_slam_scan_us, last_accepted_fix_us;
+static uint64_t nav_pose_conflict_since_us;
+#define NAV_POSE_CONFLICT_US 550000U
+#define NAV_POSE_SCAN_GAP_US 300000U
 uint32_t g_slam_keyframes;
 uint32_t g_slam_loop_closures;
 float g_slam_last_score;
@@ -364,7 +367,7 @@ void App_BuildMap_Init(void)
     diagnostic_event_id = diagnostic_dropped = 0;
     g_slam_scans = 0;
     g_slam_pose_revision = 0;
-    last_slam_scan_us = last_accepted_fix_us = 0;
+    last_slam_scan_us = last_accepted_fix_us = nav_pose_conflict_since_us = 0;
     g_slam_keyframes = 0;
     g_slam_loop_closures = 0;
     g_slam_last_score = 0.0f;
@@ -434,7 +437,7 @@ void App_BuildMap_Init(void)
 
 void App_BuildMap_SetSlamEnabled(bool enabled)
 {
-    if (enabled && !slam_enabled) last_slam_scan_us = last_accepted_fix_us = 0;
+    if (enabled && !slam_enabled) last_slam_scan_us = last_accepted_fix_us = nav_pose_conflict_since_us = 0;
     slam_enabled = enabled;
     if (enabled && map_ready) {
         SlamScanAccum_Reset(&s_fast_sram.accum);
@@ -522,12 +525,6 @@ bool App_BuildMap_GetRobotPose(Pose *pose)
     return true;
 }
 
-bool App_BuildMap_NavigationFixRecent(uint64_t now_us, uint64_t max_age_us)
-{
-    return map_ready && last_accepted_fix_us != 0U && now_us >= last_accepted_fix_us &&
-           now_us - last_accepted_fix_us <= max_age_us;
-}
-
 bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us)
 {
     const uint64_t max_scan_age_us = 750000U;
@@ -536,6 +533,46 @@ bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_aft
         now_us - last_slam_scan_us > max_scan_age_us ||
         s_sdram_pool->engine.nav_lost_frames >= SLAM_NAV_LOST_FRAMES) return false;
     return confirmed_after_us == 0U || last_accepted_fix_us > confirmed_after_us;
+}
+
+bool App_BuildMap_NavigationPoseContradicted(uint64_t now_us)
+{
+    return slam_enabled && nav_pose_conflict_since_us != 0U &&
+           last_slam_scan_us - nav_pose_conflict_since_us >= NAV_POSE_CONFLICT_US &&
+           now_us >= last_slam_scan_us && now_us - last_slam_scan_us <= NAV_POSE_SCAN_GAP_US;
+}
+
+/** @brief 区分持续且有实测证据的错位与少帧/短时失配。 */
+static void observe_navigation_pose_conflict(const SlamEngine *engine, bool accepted, uint64_t scan_us)
+{
+    const SlamMatchTrace *trace = &engine->stats.last_match_trace;
+    const SlamMatchResult *match = &engine->stats.last_match;
+    const bool poor_alignment = trace->prior_score < 0.32f && trace->prior_hit_ratio < 0.35f;
+    const bool better_heading = trace->decision == SLAM_DECISION_YAW && match->valid && !match->degenerate &&
+                                match->score >= 0.72f && match->hit_ratio >= 0.76f &&
+                                match->score >= trace->prior_score + 0.12f;
+    if (accepted || engine->mode == SLAM_MODE_MAPPING || !(poor_alignment || better_heading)) {
+        nav_pose_conflict_since_us = 0U;
+    } else if (nav_pose_conflict_since_us == 0U || scan_us < last_slam_scan_us ||
+               scan_us - last_slam_scan_us > NAV_POSE_SCAN_GAP_US) {
+        nav_pose_conflict_since_us = scan_us;
+    }
+}
+
+/** @brief 修正地图坐标后用同一整圈雷达重建局部避障证据。 */
+static void notify_corrected_scan(const SlamScan *scan, Pose corrected, uint64_t observed_at_us)
+{
+    if (!ray_observer) return;
+    Ray batch[POINT_PER_PACK];
+    unsigned count = 0U;
+    for (uint16_t i = 0U; i < scan->ray_count; ++i) {
+        const SlamCompactRay *ray = &scan->rays[i];
+        batch[count++] = (Ray){ray->angle, ray->distance, ray->hit};
+        if (count == POINT_PER_PACK || i + 1U == scan->ray_count) {
+            ray_observer(corrected, batch, (int)count, observed_at_us, ray_observer_ctx);
+            count = 0U;
+        }
+    }
 }
 
 void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *sample,
@@ -610,19 +647,23 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             g_slam_frontend_us = (uint32_t)(gpt_get_timestamp_us() - t0);
         }
         if (stepped) {
-            last_slam_scan_us = observed_at_us;
             const bool accepted = engine->stats.frontend_accepted != accepted_before;
+            observe_navigation_pose_conflict(engine, accepted, observed_at_us);
+            last_slam_scan_us = observed_at_us;
+            bool pose_revised = false;
             if (accepted) {
                 last_accepted_fix_us = observed_at_us;
                 if (hypotf(corrected.x - predicted.x, corrected.y - predicted.y) > 0.15f ||
                     fabsf(Slam_NormalizeAngle(corrected.theta - predicted.theta)) > 0.10f) {
                     g_slam_pose_revision++;
+                    pose_revised = true;
                 }
             }
             if (engine->stats.nav_obstacles_added + engine->stats.nav_obstacles_cleared != nav_changes_before) {
                 g_build_map_obstacle_revision++;
             }
             sync_front_view();
+            if (pose_revised) notify_corrected_scan(&s_fast_sram.front_scan, corrected, observed_at_us);
             last_map_pose = corrected;
             send_pose = corrected;
             g_build_map_frames++;

@@ -226,6 +226,7 @@ class SlamDiagnosticLog:
         'before_x_m', 'before_y_m', 'before_yaw_rad', 'after_x_m', 'after_y_m', 'after_yaw_rad',
         'occupied_added', 'occupied_removed',
         'navigation_state', 'navigation_error', 'navigation_path_points', 'navigation_target_index',
+        'navigation_sequence',
         'candidate_x_m', 'candidate_y_m', 'candidate_yaw_rad', 'match_stage', 'match_decision',
         'prior_score', 'prior_hit_ratio', 'ray_score', 'sweep_slot', 'sweep_decision',
         'sweep_best_score', 'sweep_alternate_score',
@@ -237,6 +238,7 @@ class SlamDiagnosticLog:
         self.previous_occupied = None
         self.previous_navigation = None
         self.previous_navigation_ns = 0
+        self.previous_path = None
         try:
             self.writer.writeheader()
         except OSError:
@@ -274,21 +276,31 @@ class SlamDiagnosticLog:
                                sweep_best_score=best_score, sweep_alternate_score=alternate_score)
                 row.update({key: value for key, value in metrics.items() if math.isfinite(value)})
         elif frame[0] == 'map' and len(frame) == 6:
-            _, scan_id, _, cells, _, metadata = frame
+            _, scan_id, pose, cells, _, metadata = frame
             snapshot_id, board_us, revision, dropped = metadata
             row = dict(event='snapshot', board_us=board_us, scan_id=scan_id,
                        snapshot_id=snapshot_id, map_revision=revision, diagnostic_dropped_total=dropped)
+            if pose is not None:
+                row.update(after_x_m=pose[0], after_y_m=pose[1], after_yaw_rad=pose[2])
             occupied = cells >= 2
             if self.previous_occupied is not None:
                 row['occupied_added'] = np.count_nonzero(occupied & ~self.previous_occupied)
                 row['occupied_removed'] = np.count_nonzero(~occupied & self.previous_occupied)
             self.previous_occupied = occupied
+        elif frame[0] == 'path':
+            _, sequence, points = frame
+            if not points or frame == self.previous_path:
+                return
+            self.previous_path = frame
+            row = dict(event='path', navigation_sequence=sequence, navigation_path_points=len(points),
+                       before_x_m=points[0][0], before_y_m=points[0][1],
+                       after_x_m=points[-1][0], after_y_m=points[-1][1])
         elif frame[0] == 'navigation':
-            _, _, _, state, error, count, target = frame
-            status = (state, error)
+            _, _, sequence, state, error, count, target = frame
+            status = (sequence, state, error, count)
             if status == self.previous_navigation and received_ns - self.previous_navigation_ns < 1_000_000_000:
                 return
-            row = dict(event='navigation', navigation_state=state, navigation_error=error,
+            row = dict(event='navigation', navigation_sequence=sequence, navigation_state=state, navigation_error=error,
                        navigation_path_points=count, navigation_target_index=target)
             self.previous_navigation = status
             self.previous_navigation_ns = received_ns

@@ -274,11 +274,12 @@ class RealStreamTest(unittest.TestCase):
                                       0.75, 1.25, 0.5, 0.875, 0.75))
 
         first = snapshot(7, 110_000, 0, 2)
+        preview = framed(b'P\x01' + struct.pack('<BBH4f', 42, 0, 2, -2.5, -3.0, -6.0, -1.25))
         recovering = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 7, 11, 327, 0))
         resumed = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 3, 0, 170, 0))
         chunks = iter([diagnostic(1, 26, 8, 100_000, 0, 6) + first[:83],
                        first[83:] + diagnostic(2, 16, 9, 120_000, 1, 7) + snapshot(8, 130_000, 1, 12),
-                       recovering + recovering + resumed])
+                       preview + preview + recovering + recovering + resumed])
         window = RealMappingWindow.__new__(RealMappingWindow)
         window.stop = threading.Event()
         window.write_lock = threading.Lock()
@@ -309,7 +310,12 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual([(row['event'], row['navigation_state'], row['navigation_error'],
                            row['navigation_path_points']) for row in rows[-2:]],
                          [('navigation', '7', '11', '327'), ('navigation', '3', '0', '170')])
-        rows = rows[:-2]
+        plan = rows[-3]
+        self.assertEqual((plan['event'], plan['navigation_sequence'], plan['navigation_path_points']),
+                         ('path', '42', '2'))
+        self.assertEqual((plan['before_x_m'], plan['before_y_m'], plan['after_x_m'], plan['after_y_m']),
+                         ('-2.5', '-3.0', '-6.0', '-1.25'))
+        rows = rows[:-3]
         self.assertEqual([row['event'] for row in rows], ['match', 'snapshot', 'loop_commit', 'snapshot'])
         self.assertEqual([row['scan_id'] for row in rows], ['42'] * 4)
         self.assertEqual([row['map_revision'] for row in rows], ['0', '0', '1', '1'])
@@ -321,6 +327,8 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(rows[0]['after_x_m'], '0.75')
         self.assertEqual(rows[-1]['occupied_added'], '1')
         self.assertEqual(rows[-1]['occupied_removed'], '1')
+        self.assertEqual((rows[-1]['after_x_m'], rows[-1]['after_y_m'], rows[-1]['after_yaw_rad']),
+                         ('1.0', '-2.0', '0.25'))
 
     def test_obstacle_boxes_use_closed_cells(self):
         mask = np.zeros((8, 8), dtype=bool)
