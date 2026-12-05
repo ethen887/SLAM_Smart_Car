@@ -89,6 +89,9 @@ typedef struct {
     SlamMatchResult last_loop;   /**< 最近一次回环匹配详情。 */
 } SlamStats;
 
+/** @brief 引擎内部记录增量扫描元数据（前台精修位姿与帧号）的最大条数。 */
+#define SLAM_ENGINE_PENDING_META_CAP 64U
+
 /** @brief SLAM 总控引擎状态对象。 */
 typedef struct {
     SlamConfig cfg;               /**< 引擎参数。 */
@@ -110,7 +113,7 @@ typedef struct {
     uint16_t backend_kf_snapshot;  /**< 后台本次优化覆盖的关键帧数量。 */
     SlamGraphEdge pending_loop_edge; /**< 后台待提交的回环边（避免直接改写前台边表）。 */
     bool has_pending_loop_edge;    /**< 是否存在待提交的回环边。 */
-    bool has_loop_verify;          /**< 是否存在待连续两帧一致性确认的大跳变回环候选。 */
+    bool has_loop_verify;          /**< 是否存在待连续两帧一致性确认的回环候选。 */
     uint16_t loop_verify_kf;       /**< 上一次待确认回环的当前关键帧下标。 */
     uint16_t loop_verify_history_kf; /**< 上一次待确认回环的历史链中心下标。 */
     Pose loop_verify_transform;    /**< 上次候选把前台位姿变换到回环匹配位姿的修正。 */
@@ -119,6 +122,9 @@ typedef struct {
     bool front_grid_stale;         /**< 导航实时更新改动了 front_map，切回建图时需重建定位似然场。 */
     uint16_t nav_lost_frames;      /**< 连续匹配回退计数，超限时自动扩窗重定位防止永久丢定位。 */
     uint16_t pending_count;        /**< 后台运行期间暂存的增量扫描数量。 */
+    bool pending_overflow;         /**< 后台运行期间增量扫描缓存是否溢出。 */
+    Pose pending_poses[SLAM_ENGINE_PENDING_META_CAP]; /**< 与 pending_scans 对齐的前台匹配精修位姿。 */
+    uint32_t pending_frames[SLAM_ENGINE_PENDING_META_CAP]; /**< 与 pending_scans 对齐的扫描帧序号。 */
     SlamStats stats;               /**< 运行统计。 */
 } SlamEngine;
 

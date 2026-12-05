@@ -307,6 +307,98 @@ static void test_large_loop_requires_confirmation(SlamEngine *eng)
     eng->ws.on_map_swap = NULL;
 }
 
+/** @brief 模拟后台异步优化耗时期间小车全速冲出 20 帧（~2 m）并存在显著里程计漂移，验证提交时不倒带跳变。 */
+static void test_async_delayed_commit_no_rewind_jump(SlamEngine *eng)
+{
+    Slam_Reset(eng);
+    Slam_SetMode(eng, SLAM_MODE_MAPPING);
+    eng->ws.on_map_swap = NULL;
+
+    // 1. 建立初始关键帧链，并构造一个已满足两帧复核的回环提交（back_map 已准备就绪）
+    Pose start = {-1.2f, -1.2f, 0.2f};
+    Ray rays[180];
+    simulate_room_scan(start, 180, rays);
+    SlamScan init_scan;
+    assert(SlamScanAccum_FromFullScan(rays, 180, start, 0.05f, 6.0f, &init_scan));
+    Pose est;
+    assert(Slam_FrontendStep(eng, &init_scan, &est));
+
+    uint16_t current = eng->cfg.loop_min_kf_gap;
+    for (uint16_t i = 0; i <= current; ++i) {
+        SlamKeyframe *kf = &eng->ws.keyframes[i];
+        kf->frame_id = (uint32_t)(i + 1U);
+        kf->pose = i < 2U ? start : (Pose){0.0f, 1.5f, 0.0f};
+        kf->odom_pose = kf->pose;
+        kf->scan = init_scan;
+    }
+    Pose correction = {0.22f, -0.06f, 0.14f};
+    eng->ws.keyframes[current].pose = Slam_PoseCompose(Slam_PoseInverse(correction), start);
+    eng->ws.keyframes[current].odom_pose = eng->ws.keyframes[current].pose;
+    eng->kf_count = (uint16_t)(current + 1U);
+    assert(!Slam_BackendStep(eng)); // 第 1 帧进入复核态
+
+    Pose next = {-1.16f, -1.23f, 0.49f};
+    simulate_room_scan(next, 180, rays);
+    SlamKeyframe *next_kf = &eng->ws.keyframes[current + 1U];
+    next_kf->frame_id = (uint32_t)(current + 2U);
+    next_kf->pose = Slam_PoseCompose(Slam_PoseInverse(correction), next);
+    next_kf->odom_pose = next_kf->pose;
+    assert(SlamScanAccum_FromFullScan(rays, 180, next_kf->odom_pose, 0.05f, 6.0f, &next_kf->scan));
+    eng->kf_count++;
+    eng->edge_count = 0U;
+    for (uint16_t i = 1; i < eng->kf_count; ++i) {
+        Pose relative = Slam_PoseRelative(eng->ws.keyframes[i - 1U].pose, eng->ws.keyframes[i].pose);
+        eng->ws.edges[eng->edge_count++] = (SlamGraphEdge){
+            (uint16_t)(i - 1U), i, relative, eng->cfg.odom_info_xy, eng->cfg.odom_info_theta, 0U
+        };
+    }
+
+    // 后台完成图优化与 Back Map 重绘，但暂不提交
+    assert(Slam_BackendStep(eng));
+    assert(eng->backend_ready_to_commit);
+
+    // 2. 模拟后台耗时期间，小车以 1.05 m/s 全速继续跑 15 帧且里程计持续严重漂移（+15% 尺度 + 偏航），
+    //    前台持续更新 map_to_odom。若 CommitBackend 用旧关键帧 odom_pose 覆写，此处会产生 > 0.6 m 倒带跳变。
+    Pose true_p = next;
+    Pose odom_p = next_kf->odom_pose;
+    eng->map_to_odom = Slam_ComputeMapToOdom(next_kf->pose, odom_p);
+    eng->last_pose = next_kf->pose;
+    const Pose expected_loop_delta = Slam_ComputeMapToOdom(
+        eng->ws.opt_poses[eng->backend_kf_snapshot - 1U], next_kf->pose);
+    for (int f = 0; f < 15; ++f) {
+        true_p.x += 0.105f * cosf(0.0f);
+        true_p.y += 0.105f * sinf(0.0f);
+        odom_p.theta = Slam_NormalizeAngle(odom_p.theta + 0.025f);
+        odom_p.x += 0.125f * cosf(odom_p.theta);
+        odom_p.y += 0.125f * sinf(odom_p.theta);
+        simulate_room_scan(true_p, 180, rays);
+        SlamScan s;
+        assert(SlamScanAccum_FromFullScan(rays, 180, odom_p, 0.05f, 6.0f, &s));
+        assert(Slam_FrontendStep(eng, &s, &est));
+    }
+    const Pose pose_before_commit = eng->last_pose;
+    const Pose expected_after_commit = Slam_PoseCompose(expected_loop_delta, pose_before_commit);
+
+    // 3. 提交后台结果：验证位姿精确满足增量变换 loop_delta，绝不倒带丢失后台期间的前台纠偏
+    assert(Slam_CommitBackend(eng));
+    Pose pose_after_commit;
+    assert(Slam_OdomToMapPose(eng, odom_p, &pose_after_commit));
+    float delta_err_xy = hypotf(pose_after_commit.x - expected_after_commit.x,
+                                pose_after_commit.y - expected_after_commit.y);
+    float delta_err_th = fabsf(Slam_NormalizeAngle(pose_after_commit.theta - expected_after_commit.theta));
+    assert(delta_err_xy < 0.01f);
+    assert(delta_err_th < 0.01f);
+
+    // 4. 验证切出建图模式时自动作废未提交的陈旧后台结果
+    eng->backend_ready_to_commit = true;
+    Slam_SetMode(eng, SLAM_MODE_LOCALIZATION);
+    assert(!eng->backend_ready_to_commit);
+    assert(!Slam_CommitBackend(eng));
+
+    printf("[PASS] test_async_delayed_commit_no_rewind_jump (delta_err_xy=%.4fm, delta_err_th=%.4frad)\n",
+           delta_err_xy, delta_err_th);
+}
+
 static void test_full_engine_and_localization_mode(void)
 {
     MapConfig mcfg = {160, 160, 0.04f, -3.2f, -3.2f, -0.4f, 0.85f, -4.0f, 4.0f};
@@ -341,8 +433,8 @@ static void test_full_engine_and_localization_mode(void)
     ws.graph_ws.pcg_p = (float *)calloc((size_t)max_kf * 3U, sizeof(float));
     ws.graph_ws.pcg_ap = (float *)calloc((size_t)max_kf * 3U, sizeof(float));
     ws.graph_ws.trial_poses = (Pose *)calloc(max_kf, sizeof(Pose));
-    ws.max_pending_scans = 16;
-    ws.pending_scans = (SlamScan *)calloc(16, sizeof(SlamScan));
+    ws.max_pending_scans = 64;
+    ws.pending_scans = (SlamScan *)calloc(64, sizeof(SlamScan));
     ws.front_rays = (Ray *)calloc(SLAM_MAX_SCAN_POINTS, sizeof(Ray));
     ws.back_rays = (Ray *)calloc(SLAM_MAX_SCAN_POINTS, sizeof(Ray));
 
@@ -421,6 +513,7 @@ static void test_full_engine_and_localization_mode(void)
     printf("[PASS] test_full_engine_and_localization_mode (max_odom_err=%.3fm -> max_slam_err=%.4fm, loops=%u)\n",
            max_odom_err, max_slam_err, eng.stats.loop_closures);
     test_large_loop_requires_confirmation(&eng);
+    test_async_delayed_commit_no_rewind_jump(&eng);
 
     free(snapshot);
     free(ws.front_cells); free(ws.front_marks); free(ws.back_cells); free(ws.back_marks);
