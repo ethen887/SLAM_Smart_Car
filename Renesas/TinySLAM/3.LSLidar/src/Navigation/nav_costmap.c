@@ -98,6 +98,55 @@ static uint8_t inflation_cost(double cells, float resolution, const NavCostmapCo
                      exp(-config->cost_scaling_factor * (meters - config->inscribed_radius_m)));
 }
 
+/** @brief 统计二值致命障碍图中 (x, y) 的 8-邻域致命格数量，并记录首个邻域坐标。 */
+static int count_lethal_neighbors(const uint8_t *costs, int w, int h, int x, int y,
+                                  int *first_nx, int *first_ny)
+{
+    int neighbors = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        const uint8_t *row = &costs[(size_t)ny * (size_t)w];
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const int nx = x + dx;
+            if (nx < 0 || nx >= w) continue;
+            if (row[nx] == NAV_COST_LETHAL || row[nx] == NAV_COST_INSCRIBED) {
+                if (neighbors == 0 && first_nx && first_ny) {
+                    *first_nx = nx;
+                    *first_ny = ny;
+                }
+                if (++neighbors >= 2) return neighbors;
+            }
+        }
+    }
+    return neighbors;
+}
+
+/**
+ * @brief 保墙去孤立小噪点滤波（精确剔除 8-连通像素数 < 3 的 4~8 cm 孤立碎点，完整保留 1 格薄墙及端点）。
+ * @note 在膨胀前调用，此时 costs 中仅含 FREE / LETHAL / UNKNOWN，可借用 INSCRIBED 作为同步标记避免原地破坏邻域判断。
+ */
+static void despeckle_lethal_cells(uint8_t *costs, int w, int h)
+{
+    for (int y = 0; y < h; ++y) {
+        const size_t base = (size_t)y * (size_t)w;
+        for (int x = 0; x < w; ++x) {
+            if (costs[base + (size_t)x] != NAV_COST_LETHAL) continue;
+            int nx = 0, ny = 0;
+            const int deg = count_lethal_neighbors(costs, w, h, x, y, &nx, &ny);
+            if (deg >= 2) continue;
+            if (deg == 0 || count_lethal_neighbors(costs, w, h, nx, ny, NULL, NULL) < 2) {
+                costs[base + (size_t)x] = NAV_COST_INSCRIBED;
+            }
+        }
+    }
+    const size_t count = (size_t)w * (size_t)h;
+    for (size_t i = 0; i < count; ++i) {
+        if (costs[i] == NAV_COST_INSCRIBED) costs[i] = NAV_COST_FREE;
+    }
+}
+
 bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
                       uint8_t *costs, size_t cost_capacity,
                       NavInflationWorkspace *scratch, NavCostmap *out)
@@ -111,7 +160,8 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
         config->inflation_radius_m < config->inscribed_radius_m ||
         !isfinite(config->cost_scaling_factor) || config->cost_scaling_factor < 0) return false;
 
-    size_t count = (size_t)grid.width * (size_t)grid.height;
+    const size_t width = (size_t)grid.width;
+    size_t count = width * (size_t)grid.height;
     if (cost_capacity < count) return false;
     double radius = ceil((double)config->inflation_radius_m / grid.resolution);
     if (radius > MAX_GRID_SIDE) return false;
@@ -125,15 +175,30 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
     for (size_t i = 0; i < count; ++i) {
         const Cell *cell = &map->cells[i];
         if (!cell->observed || !isfinite(cell->log_odds)) costs[i] = NAV_COST_UNKNOWN;
-        else costs[i] = cell->log_odds >= config->occupied_log_odds ? NAV_COST_LETHAL : NAV_COST_FREE;
+        else if (cell->log_odds >= config->occupied_log_odds &&
+                 (!config->is_cleared ||
+                  !config->is_cleared((int)(i % width), (int)(i / width), config->clear_ctx))) {
+            costs[i] = NAV_COST_LETHAL;
+        } else {
+            costs[i] = NAV_COST_FREE;
+        }
     }
+    despeckle_lethal_cells(costs, grid.width, grid.height);
 
     if (radius > 0) {
+        const float limit_cells = config->limit_inflation_to_radius
+                                      ? config->inflation_radius_m / grid.resolution
+                                      : (float)radius;
+        /* 为未知种子加平方距离偏置，使其对已知格产生的最高代价低于内切代价。 */
+        const float soft_seed = config->inscribed_radius_m / grid.resolution + 1.0f;
         float *dist = scratch->distance_squared;
         for (size_t i = 0; i < count; ++i) {
-            bool seed = costs[i] == NAV_COST_LETHAL ||
-                        (config->inflate_around_unknown && costs[i] == NAV_COST_UNKNOWN);
-            dist[i] = seed ? 0.0f : INFINITY;
+            const bool unknown = costs[i] == NAV_COST_UNKNOWN;
+            if (costs[i] == NAV_COST_LETHAL || (unknown && config->inflate_around_unknown)) {
+                dist[i] = 0.0f;
+            } else {
+                dist[i] = unknown && config->soft_inflate_around_unknown ? soft_seed * soft_seed : INFINITY;
+            }
         }
         /* 先按列再按行计算，得到到最近种子的二维欧氏平方距离。 */
         for (int x = 0; x < grid.width; ++x) {
@@ -147,7 +212,7 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
         }
         for (size_t i = 0; i < count; ++i) {
             float distance = sqrtf(dist[i]);
-            if (distance > radius) continue;
+            if (distance > limit_cells) continue;
             uint8_t cost = scratch->cost_lut[(size_t)(distance * LUT_PRECISION + 0.5f)];
             /* 未知格的值最大，允许覆盖时需单独处理。 */
             if (cost > costs[i] || (costs[i] == NAV_COST_UNKNOWN &&

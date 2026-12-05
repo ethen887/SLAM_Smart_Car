@@ -1,4 +1,6 @@
 """瑞萨板真实数据实时显示，串口线程收发及维持心跳，Tk 主线程更新地图。"""
+import csv
+from datetime import datetime
 import math
 import queue
 import struct
@@ -13,6 +15,23 @@ from matplotlib.patches import Rectangle
 from matplotlib.collections import PatchCollection
 import numpy as np
 from simulation import Grid, defaults
+
+BOARD_MAP_SPAN = 18.0
+MAP_VIEW_LIMITS = (-BOARD_MAP_SPAN / 2, BOARD_MAP_SPAN / 2)
+BOARD_MAP_RESOLUTION = 0.04
+BOARD_SNAPSHOT_SIZE = 225
+SLAM_DIAGNOSTIC = struct.Struct('<2sBBIQIII8f')
+SNAPSHOT_DIAGNOSTIC = struct.Struct('<IQII')
+BOARD_SNAPSHOT_PAYLOAD = 19 + (BOARD_SNAPSHOT_SIZE**2 + 3) // 4 + SNAPSHOT_DIAGNOSTIC.size
+# Snapshot payload length -> (grid width, span in meters by protocol version).
+SNAPSHOT_LAYOUTS = {
+    2519: (100, {3: 6.0}),
+    22519: (300, {4: 6.0, 5: 12.0, 6: 24.0}),
+    3926: (125, {7: 10.0}),
+    7676: (175, {8: 14.0}),
+    7696: (175, {9: 14.0}),
+    BOARD_SNAPSHOT_PAYLOAD: (BOARD_SNAPSHOT_SIZE, {10: BOARD_MAP_SPAN}),
+}
 
 
 def _crc_entry(value):
@@ -42,7 +61,9 @@ def relative_pose(pose, origin):
 
 def real_map_settings():
     settings = defaults()['map']
-    settings.update(width=300, height=300, resolution=0.04, origin_x=-6.0, origin_y=-6.0)
+    size = round(BOARD_MAP_SPAN / BOARD_MAP_RESOLUTION)
+    settings.update(width=size, height=size, resolution=BOARD_MAP_RESOLUTION,
+                    origin_x=MAP_VIEW_LIMITS[0], origin_y=MAP_VIEW_LIMITS[0])
     return settings
 
 
@@ -78,8 +99,8 @@ def obstacle_boxes(occupied, min_cells=1):
 
 
 NAV_PLAN, NAV_PATH_RECEIVED, NAV_GET_PATH = 8, 9, 10
-NAV_PLANNING, NAV_READY, NAV_RUNNING, NAV_PREVIEW = 1, 2, 3, 8
-MAX_PATH_POINTS = 1000
+NAV_PLANNING, NAV_READY, NAV_RUNNING, NAV_RECOVERING, NAV_PREVIEW = 1, 2, 3, 7, 8
+MAX_PATH_POINTS = 1500
 
 
 def navigation_command(command, sequence, goal=None):
@@ -90,10 +111,12 @@ def navigation_command(command, sequence, goal=None):
 
 
 NAV_STATES = ('手动建图', 'NavFn 规划中', '路线就绪，按手柄 START 发车', '自动运行', '已停止',
-              '已到达终点', '错误', '暂停，等待恢复', '等待路径预览')
-NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效位姿', '路径或搜索工作区容量不足',
-              '等待通信恢复', '起终点或路径受到障碍物阻挡', '小车已偏离规划起点，请重新点选终点',
-              '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败')
+              '已到达终点', '错误', '自主恢复中', '等待路径预览')
+NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效地图位姿', '路径或搜索工作区容量不足',
+              '等待通信恢复', '起终点或路径受到障碍物阻挡', '小车已偏离预览起点',
+              '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败',
+              '底盘里程计缺失或超时（150 ms）', '等待足够的里程计样本估算速度', '制动中，等待车身停稳',
+              '等待新的雷达观测')
 
 
 class StreamParser:
@@ -109,16 +132,34 @@ class StreamParser:
                 del self.buf[0]
                 continue
             length = int.from_bytes(self.buf[2:4], 'little')
-            is_path = 14 <= length <= 6 + 8 * MAX_PATH_POINTS and (length - 6) % 8 == 0
-            if not is_path and length not in (10, 2519, 22519) and (length < 17 or length > 145 or (length - 17) % 8):
+            path_length = 14 <= length <= 6 + 8 * MAX_PATH_POINTS and (length - 6) % 8 == 0
+            snapshot_layout = SNAPSHOT_LAYOUTS.get(length)
+            is_diagnostic = length == SLAM_DIAGNOSTIC.size
+            if not path_length and snapshot_layout is None and length != 10 and not is_diagnostic and (
+                length < 17 or length > 145 or (length - 17) % 8
+            ):
                 self.bad += 1; del self.buf[0]; continue
             total = length + 6
-            if is_path and len(self.buf) >= 6 and self.buf[4:6] != b'P\x01':
-                self.bad += 1; del self.buf[0]; continue
+            is_path = False
+            if path_length:
+                # A v7 snapshot and a 490-point path have the same payload length.
+                if len(self.buf) < 6: break
+                is_path = self.buf[4:6] == b'P\x01'
+                if not is_path and (snapshot_layout is None or self.buf[4] != ord('M')):
+                    self.bad += 1; del self.buf[0]; continue
             if len(self.buf) < total: break
             frame = self.buf[:total]
             if crc16(frame[2:-2]) != int.from_bytes(frame[-2:], 'little'):
                 self.bad += 1; del self.buf[0]; continue
+            if is_diagnostic:
+                tag, event, flags, event_id, board_us, scan_id, revision, snapshot_id, *values = \
+                    SLAM_DIAGNOSTIC.unpack_from(frame, 4)
+                if tag != b'D\x01' or event not in (1, 2):
+                    self.bad += 1
+                else:
+                    result.append(('slam_diagnostic', event, flags, event_id, board_us,
+                                   scan_id, revision, snapshot_id, *values))
+                del self.buf[:total]; continue
             if is_path:
                 count = (length - 6) // 8
                 points = tuple(struct.iter_unpack('<ff', frame[10:-2]))
@@ -134,17 +175,21 @@ class StreamParser:
                     self.bad += 1; del self.buf[:total]; continue
                 result.append(('navigation', *struct.unpack_from('<BBBBHH', frame, 6)))
                 del self.buf[:total]; continue
-            if length in (2519, 22519):
-                size = 100 if length == 2519 else 300
-                versions = (3,) if size == 100 else (4, 5)
-                if frame[4] != ord('M') or frame[5] not in versions or frame[22] > 1:
+            if snapshot_layout is not None:
+                size, spans = snapshot_layout
+                if frame[4] != ord('M') or frame[5] not in spans or frame[22] > 1:
                     self.bad += 1; del self.buf[:total]; continue
                 seq, x, y, yaw = struct.unpack_from('<Ifff', frame, 6)
                 if not all(math.isfinite(v) for v in (x, y, yaw)):
                     self.bad += 1; del self.buf[:total]; continue
-                packed = np.frombuffer(frame, dtype=np.uint8, count=size*size//4, offset=23)
-                cells = ((packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3).reshape(size, size)
-                result.append(('map', seq, (x, y, yaw) if frame[22] else None, cells, 12.0 if frame[5] == 5 else 6.0))
+                packed = np.frombuffer(frame, dtype=np.uint8, count=(size * size + 3) // 4, offset=23)
+                unpacked = (packed[:, None] >> np.array([0, 2, 4, 6], dtype=np.uint8)) & 3
+                cells = unpacked.ravel()[:size * size].reshape(size, size)
+                snapshot = ('map', seq, (x, y, yaw) if frame[22] else None, cells, spans[frame[5]])
+                if frame[5] >= 9:
+                    metadata = SNAPSHOT_DIAGNOSTIC.unpack_from(frame, 23 + packed.size)
+                    snapshot += (metadata,)
+                result.append(snapshot)
                 del self.buf[:total]; continue
             seq, x, y, yaw, count = struct.unpack_from('<IfffB', frame, 4)
             if count > 16 or length != 17 + 8 * count:
@@ -155,6 +200,67 @@ class StreamParser:
             result.append((seq, (x, y, yaw), rays))
             del self.buf[:total]
         return result
+
+
+class SlamDiagnosticLog:
+    fields = (
+        'event', 'board_us', 'pc_receive_unix_ns', 'event_id', 'scan_id', 'snapshot_id',
+        'map_revision', 'diagnostic_dropped_total', 'mapping', 'match_result',
+        'match_valid', 'match_degenerate', 'score', 'hit_ratio',
+        'before_x_m', 'before_y_m', 'before_yaw_rad', 'after_x_m', 'after_y_m', 'after_yaw_rad',
+        'occupied_added', 'occupied_removed',
+        'navigation_state', 'navigation_error', 'navigation_path_points', 'navigation_target_index',
+    )
+
+    def __init__(self, path):
+        self.stream = path.open('x', encoding='utf-8', newline='', buffering=1)
+        self.writer = csv.DictWriter(self.stream, self.fields)
+        self.previous_occupied = None
+        self.previous_navigation = None
+        try:
+            self.writer.writeheader()
+        except OSError:
+            self.stream.close()
+            raise
+
+    def record(self, frame):
+        if frame[0] == 'slam_diagnostic':
+            (_, event, flags, event_id, board_us, scan_id, revision, snapshot_id,
+             before_x, before_y, before_yaw, after_x, after_y, after_yaw, score, hit_ratio) = frame
+            row = dict(event='match' if event == 1 else 'loop_commit', board_us=board_us,
+                       event_id=event_id, scan_id=scan_id, map_revision=revision,
+                       snapshot_id=snapshot_id, mapping=int(bool(flags & 16)), score=score, hit_ratio=hit_ratio,
+                       before_x_m=before_x, before_y_m=before_y, before_yaw_rad=before_yaw,
+                       after_x_m=after_x, after_y_m=after_y, after_yaw_rad=after_yaw)
+            if event == 1:
+                row['match_result'] = 'bootstrap' if flags & 1 else ('accepted' if flags & 8 else 'fallback')
+                row['match_valid'] = int(bool(flags & 2))
+                row['match_degenerate'] = int(bool(flags & 4))
+        elif frame[0] == 'map' and len(frame) == 6:
+            _, scan_id, _, cells, _, metadata = frame
+            snapshot_id, board_us, revision, dropped = metadata
+            row = dict(event='snapshot', board_us=board_us, scan_id=scan_id,
+                       snapshot_id=snapshot_id, map_revision=revision, diagnostic_dropped_total=dropped)
+            occupied = cells >= 2
+            if self.previous_occupied is not None:
+                row['occupied_added'] = np.count_nonzero(occupied & ~self.previous_occupied)
+                row['occupied_removed'] = np.count_nonzero(~occupied & self.previous_occupied)
+            self.previous_occupied = occupied
+        elif frame[0] == 'navigation':
+            _, _, _, state, error, count, target = frame
+            status = (state, error)
+            if status == self.previous_navigation:
+                return
+            row = dict(event='navigation', navigation_state=state, navigation_error=error,
+                       navigation_path_points=count, navigation_target_index=target)
+            self.previous_navigation = status
+        else:
+            return
+        row['pc_receive_unix_ns'] = time.time_ns()
+        self.writer.writerow(row)
+
+    def close(self):
+        self.stream.close()
 
 
 class RealMappingWindow:
@@ -173,7 +279,7 @@ class RealMappingWindow:
         ttk.Button(top, text='断开', command=self.disconnect).pack(side='left')
         ttk.Label(top, text='显示板端地图快照').pack(side='left', padx=8)
         navigation_bar = ttk.Frame(self.win); navigation_bar.pack(fill='x', padx=8, pady=4)
-        ttk.Label(navigation_bar, text='建图后左键点选地图终点，预览后按手柄 START 启停').pack(side='left', padx=6)
+        ttk.Label(navigation_bar, text='建图后左键点选地图终点，按一次手柄 START 发车').pack(side='left', padx=6)
         ttk.Button(navigation_bar, text='Stop（急停）', command=lambda: self.send_navigation(4)).pack(side='left')
         ttk.Button(navigation_bar, text='手动控制', command=lambda: self.send_navigation(6)).pack(side='left', padx=6)
         self.nav_status = tk.StringVar(value='导航：等待连接。')
@@ -191,8 +297,11 @@ class RealMappingWindow:
                                         values=('9600', '19200', '38400', '57600', '115200', '230400', '460800', '921600'))
         self.baud_select.pack(side='left', padx=4)
         ttk.Label(serial_options, text='8N1（可输入其他波特率；连接后修改需重新连接）').pack(side='left')
-        self.status = tk.StringVar(value='连接后等待板端地图快照，范围 -6 至 +6 米。')
+        view_min, view_max = MAP_VIEW_LIMITS
+        self.status = tk.StringVar(value=f'连接后等待板端地图快照，显示范围 {view_min:+g} 至 {view_max:+g} 米。')
         ttk.Label(self.win, textvariable=self.status).pack(fill='x', padx=8)
+        self.log_status = tk.StringVar(value='连接后自动保存建图诊断 CSV。')
+        ttk.Label(self.win, textvariable=self.log_status).pack(fill='x', padx=8)
         self.fig = Figure(figsize=(7, 7)); self.fig.subplots_adjust(left=.12, right=.95, bottom=.12, top=.95); self.ax = self.fig.add_subplot(111)
         self.canvas = FigureCanvasTkAgg(self.fig, self.win); self.canvas.get_tk_widget().pack(fill='both', expand=True)
         self.refresh(); self.clear(); self.win.after(100, self.tick)
@@ -207,7 +316,7 @@ class RealMappingWindow:
         if not self.device or self.map_pose is None:
             self.nav_status.set('导航：请先连接并等待板端地图和位姿。')
             return
-        if self.nav_state in (NAV_PLANNING, NAV_RUNNING) or self.pending_navigation:
+        if self.nav_state in (NAV_PLANNING, NAV_RUNNING, NAV_RECOVERING) or self.pending_navigation:
             return
         self.send_navigation(NAV_PLAN, (event.xdata, event.ydata))
 
@@ -241,8 +350,8 @@ class RealMappingWindow:
     def clear(self):
         with self.map_lock: self.latest_map = self.latest_path = None
         if self.grid: self.grid.close()
-        self.map_span = 12.0
-        self.grid = None; self.cells = np.zeros((300, 300), dtype=np.uint8)
+        self.map_span = BOARD_MAP_SPAN
+        self.grid = None; self.cells = np.zeros((BOARD_SNAPSHOT_SIZE, BOARD_SNAPSHOT_SIZE), dtype=np.uint8)
         self.count = 0; self.last = None; self.gaps = 0; self.synced = False
         self.map_pose = None
         self.requested_plan = None
@@ -265,11 +374,20 @@ class RealMappingWindow:
             messagebox.showerror('波特率错误', '请输入大于 0 的整数波特率。', parent=self.win); return
         try:
             import serial
-            self.device = serial.Serial(self.port.get(), baud, timeout=0.1, write_timeout=0.2)
+            self.device = serial.Serial(self.port.get(), baud, timeout=0.02, write_timeout=0.2)
         except Exception as exc:
             messagebox.showerror('串口连接失败', str(exc), parent=self.win); return
         self.stop.clear(); self.parser = StreamParser(); self.queue = queue.Queue(maxsize=64); self.clear()
-        self.worker = threading.Thread(target=self.read_loop, daemon=True); self.worker.start()
+        log = None
+        directory = Path(__file__).resolve().parent / 'out' / 'slam_diagnostics'
+        path = directory / f'slam_{datetime.now():%Y%m%d_%H%M%S_%f}.csv'
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            log = SlamDiagnosticLog(path)
+            self.log_status.set(f'自动保存诊断日志 · {path.name}')
+        except OSError as exc:
+            self.log_status.set(f'无法创建诊断日志 · {exc}')
+        self.worker = threading.Thread(target=self.read_loop, args=(log,), daemon=True); self.worker.start()
         self.write_navigation_aux(NAV_GET_PATH, 0)
         self.status.set(f'已连接 {self.port.get()}，等待板端地图快照；请确认烧录了支持快照的固件。')
 
@@ -281,8 +399,9 @@ class RealMappingWindow:
             except queue.Empty: pass
             self.queue.put_nowait(event)
 
-    def read_loop(self):
+    def read_loop(self, log=None):
         last_heartbeat = 0.0
+        log_failed = False
         try:
             while not self.stop.is_set():
                 now = time.monotonic()
@@ -291,8 +410,16 @@ class RealMappingWindow:
                         frame = navigation_command(5, 0)
                         if self.device.write(frame) != len(frame): raise OSError('心跳未完整发送')
                     last_heartbeat = now
-                data = self.device.read(4096)
+                waiting = getattr(self.device, 'in_waiting', 0)
+                read_size = min(32768, waiting) if isinstance(waiting, int) and waiting > 0 else 4096
+                data = self.device.read(read_size)
                 for frame in self.parser.feed(data):
+                    if log is not None and not log_failed:
+                        try:
+                            log.record(frame)
+                        except OSError as exc:
+                            log_failed = True
+                            self.post_event(('log_error', str(exc)))
                     if frame[0] == 'map':
                         with self.map_lock: self.latest_map = frame
                     elif frame[0] == 'path':
@@ -300,6 +427,12 @@ class RealMappingWindow:
                     elif frame[0] == 'navigation': self.post_event(frame)
         except Exception as exc:
             if not self.stop.is_set(): self.post_event(('error', str(exc)))
+        finally:
+            if log is not None:
+                try:
+                    log.close()
+                except OSError as exc:
+                    self.post_event(('log_error', str(exc)))
 
     def write_navigation_aux(self, command, sequence):
         """发送路径同步帧，保留普通导航命令的确认状态。"""
@@ -326,12 +459,15 @@ class RealMappingWindow:
             latest_path = self.latest_path; self.latest_path = None
         if latest is not None:
             _, self.last, pose, self.cells = latest[:4]
-            self.map_span = latest[4] if len(latest)>4 else 12.0
+            self.map_span = latest[4] if len(latest)>4 else BOARD_MAP_SPAN
             self.count += 1; received = True
         for _ in range(500):
             try: item = self.queue.get_nowait()
             except queue.Empty: break
             if item[0] == 'error': self.status.set('串口异常：' + item[1]); self.disconnect(); break
+            if item[0] == 'log_error':
+                self.log_status.set(f'诊断日志写入失败 · {item[1]}')
+                continue
             if item[0] == 'navigation':
                 _, cmd, seq, state, error, count, target = item
                 self.last_nav_received = now
@@ -345,12 +481,13 @@ class RealMappingWindow:
                 self.nav_status.set(f'导航：{NAV_STATES[state]}；{NAV_ERRORS[error]}；路径点 {count}，目标 {min(target+1, count)}/{count}')
                 continue
             _, seq, pose, self.cells = item[:4]
-            self.map_span = item[4] if len(item)>4 else 12.0
+            self.map_span = item[4] if len(item)>4 else BOARD_MAP_SPAN
             self.last = seq; self.count += 1; received = True
         if received:
             self.map_pose = pose
             self.draw(pose)
-            self.status.set(f'显示板端闭运算地图；快照 {self.count}，板端帧 {self.last}，CRC/格式错误 {self.parser.bad}')
+            snapshot_id = latest[5][0] if latest is not None and len(latest) == 6 else self.count
+            self.status.set(f'显示板端闭运算地图；快照 {snapshot_id}，板端帧 {self.last}，CRC/格式错误 {self.parser.bad}')
         if latest_path is not None and self.device:
             _, seq, points = latest_path
             if self.requested_plan is None or seq == self.requested_plan:
@@ -359,36 +496,44 @@ class RealMappingWindow:
                 self.goal_dot.set_data(x[-1:], y[-1:])
                 self.canvas.draw()
                 self.write_navigation_aux(NAV_PATH_RECEIVED, seq)
-        self.win.after(100, self.tick)
+        self.win.after(50, self.tick)
 
     def draw(self, pose):
         cfg = real_map_settings(); cells = self.cells
-        # v3/v4 retain their original 6 m extent; v5 covers 12 m.
         cfg['height'], cfg['width'] = cells.shape
-        span = getattr(self, 'map_span', 12.0)
+        span = getattr(self, 'map_span', BOARD_MAP_SPAN)
         cfg['origin_x'] = cfg['origin_y'] = -span/2
         cfg['resolution'] = span / cells.shape[1]
         values = np.where(cells >= 2, 0.0, np.where(cells == 1, 1.0, 0.5))
         extent = (cfg['origin_x'], cfg['origin_x'] + cfg['width'] * cfg['resolution'],
                   cfg['origin_y'], cfg['origin_y'] + cfg['height'] * cfg['resolution'])
         if not hasattr(self, 'map_image'):
-            self.map_image = self.ax.imshow(values, origin='lower', extent=extent, cmap='gray', vmin=0, vmax=1)
+            self.map_image = self.ax.imshow(values, origin='lower', extent=extent,
+                                            cmap='gray', vmin=0, vmax=1, interpolation='nearest')
             self.box_artist = PatchCollection([], facecolor='none', edgecolor='#ff9e00', linewidth=1.0)
             self.ax.add_collection(self.box_artist)
-            self.pose_dot, = self.ax.plot([], [], 'ro', markersize=4)
-            self.pose_arrow = None
-            self.ax.set_xlim(extent[:2]); self.ax.set_ylim(extent[2:])
+            self.pose_dot, = self.ax.plot([], [], 'ro', markersize=4, zorder=5)
+            self.pose_heading, = self.ax.plot([], [], color='red', linewidth=2, zorder=5)
+            self.ax.set_xlim(MAP_VIEW_LIMITS)
+            self.ax.set_ylim(MAP_VIEW_LIMITS)
             self.ax.set_xlabel('X (m)'); self.ax.set_ylabel('Y (m)'); self.ax.set_aspect('equal')
-        self.map_image.set_data(values); self.map_image.set_extent(extent)
-        self.ax.set_xlim(extent[:2]); self.ax.set_ylim(extent[2:])
+            self._last_extent = extent
+        self.map_image.set_data(values)
+        if getattr(self, '_last_extent', None) != extent:
+            self.map_image.set_extent(extent)
+            self._last_extent = extent
         boxes = [Rectangle((extent[0] + x0 * cfg['resolution'], extent[2] + y0 * cfg['resolution']),
                            (x1-x0) * cfg['resolution'], (y1-y0) * cfg['resolution'])
                  for x0, y0, x1, y1 in obstacle_boxes(cells == 2)]
         self.box_artist.set_paths(boxes)
-        if self.pose_arrow is not None: self.pose_arrow.remove(); self.pose_arrow = None
         self.pose_dot.set_data([pose[0]] if pose else [], [pose[1]] if pose else [])
         if pose:
-            self.pose_arrow = self.ax.arrow(pose[0], pose[1], 0.2*math.cos(pose[2]), 0.2*math.sin(pose[2]), color='red', head_width=.06)
+            self.pose_heading.set_data(
+                [pose[0], pose[0] + 0.45 * math.cos(pose[2])],
+                [pose[1], pose[1] + 0.45 * math.sin(pose[2])]
+            )
+        else:
+            self.pose_heading.set_data([], [])
         self.canvas.draw_idle()
 
     def disconnect(self):

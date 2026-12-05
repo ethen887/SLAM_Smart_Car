@@ -1,13 +1,16 @@
+import csv
+from pathlib import Path
 import queue
 import threading
 import math
 import struct
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import numpy as np
 from matplotlib.figure import Figure
-from real_mapping import RealMappingWindow, StreamParser, crc16, map_rays, relative_pose, real_map_settings, obstacle_boxes, navigation_command
+from real_mapping import RealMappingWindow, SlamDiagnosticLog, StreamParser, crc16, map_rays, relative_pose, real_map_settings, obstacle_boxes, navigation_command
 from simulation import Grid, defaults
 from run_demo import build
 
@@ -81,13 +84,13 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(obstacle_boxes(mask, 2), [(0, 0, 4, 2)])
         self.assertEqual(obstacle_boxes(np.ones((300, 300), dtype=bool)), [(0, 0, 300, 300)])
 
-    def test_real_map_covers_twelve_meters(self):
+    def test_real_map_covers_eighteen_meters(self):
         cfg = real_map_settings()
-        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 12.0)
-        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 12.0)
-        self.assertEqual((cfg['width'], cfg['height']), (300, 300))
+        self.assertAlmostEqual(cfg['width'] * cfg['resolution'], 18.0)
+        self.assertAlmostEqual(cfg['height'] * cfg['resolution'], 18.0)
+        self.assertEqual((cfg['width'], cfg['height']), (450, 450))
         self.assertEqual(cfg['resolution'], 0.04)
-        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-6.0, -6.0))
+        self.assertEqual((cfg['origin_x'], cfg['origin_y']), (-9.0, -9.0))
 
     def test_first_pose_centers_map_without_rotating_frame(self):
         origin = (3.0, -5.0)
@@ -112,7 +115,7 @@ class RealStreamTest(unittest.TestCase):
         cells = np.zeros((300, 300), dtype=np.uint8)
         cells[0, 1] = 2
         window = SimpleNamespace(
-            cells=cells,
+            cells=cells, map_span=24.0,
             ax=Figure().add_subplot(111), canvas=SimpleNamespace(draw_idle=Mock()))
         RealMappingWindow.draw(window, (0, 0, 0))
         image = np.array(window.ax.images[0].get_array())
@@ -120,12 +123,23 @@ class RealStreamTest(unittest.TestCase):
         self.assertLess(image[0, 1], image[0, 0])  # Occupied has lower brightness.
         self.assertLess(window.ax.images[0].cmap(image[0, 1])[0],
                         window.ax.images[0].cmap(image[0, 0])[0])  # And is darker.
-        first_arrow = window.ax.patches[-1].get_path().vertices.copy()
+        np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0.45], [0, 0]), atol=1e-8)
         RealMappingWindow.draw(window, (0, 0, math.pi / 2))
         np.testing.assert_array_equal(image, window.ax.images[0].get_array())
-        self.assertEqual(window.ax.get_xlim(), (-6, 6))
-        self.assertEqual(window.ax.get_ylim(), (-6, 6))
-        self.assertFalse(np.allclose(first_arrow, window.ax.patches[-1].get_path().vertices))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-12, 12, -12, 12))
+        self.assertEqual(window.ax.get_xlim(), (-9, 9))
+        self.assertEqual(window.ax.get_ylim(), (-9, 9))
+        np.testing.assert_allclose(window.pose_heading.get_data(), ([0, 0], [0, 0.45]), atol=1e-8)
+        window.map_span = 14.0
+        window.cells = np.zeros((175, 175), dtype=np.uint8)
+        RealMappingWindow.draw(window, (0, 0, 0))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-7, 7, -7, 7))
+        window.map_span = 18.0
+        window.cells = np.zeros((225, 225), dtype=np.uint8)
+        RealMappingWindow.draw(window, (0, 0, 0))
+        self.assertEqual(tuple(window.map_image.get_extent()), (-9, 9, -9, 9))
+        self.assertEqual(window.ax.get_xlim(), (-9, 9))
+        self.assertEqual(window.ax.get_ylim(), (-9, 9))
 
     def test_snapshot_fragmented_and_reconnect(self):
         cells = np.zeros(10000, dtype=np.uint8)
@@ -146,7 +160,7 @@ class RealStreamTest(unittest.TestCase):
         cells = np.zeros(90000, dtype=np.uint8)
         cells[0:4] = [0, 1, 2, 3]; cells[-4:] = [3, 2, 1, 0]
         packed = (cells.reshape(-1, 4) * np.array([1, 4, 16, 64], dtype=np.uint8)).sum(axis=1).astype(np.uint8)
-        payload = b'M\x05' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.3, 1) + packed.tobytes()
+        payload = b'M\x06' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.3, 1) + packed.tobytes()
         body = struct.pack('<H', len(payload)) + payload
         wire = b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
         self.assertEqual(len(wire), 22525)
@@ -155,11 +169,111 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][3].shape, (300, 300))
         np.testing.assert_array_equal(rows[0][3].ravel(), cells)
-        self.assertEqual(rows[0][4], 12.0)
-        legacy = bytearray(wire); legacy[5] = 4
-        legacy[-2:] = struct.pack('<H', crc16(legacy[2:-2]))
-        self.assertEqual(StreamParser().feed(legacy)[0][4], 6.0)
+        self.assertEqual(rows[0][4], 24.0)
+        for version, span in ((4, 6.0), (5, 12.0)):
+            with self.subTest(version=version):
+                legacy = bytearray(wire)
+                legacy[5] = version
+                legacy[-2:] = struct.pack('<H', crc16(legacy[2:-2]))
+                self.assertEqual(StreamParser().feed(legacy)[0][4], span)
         self.assertEqual(parser.bad, 0)
+
+    def test_snapshots_interleaved_with_navigation_path(self):
+        def framed(payload):
+            body = struct.pack('<H', len(payload)) + payload
+            return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+
+        path = framed(b'P\x01\x2a\x00' + struct.pack('<H', 490) + struct.pack('<ff', 1.0, -2.0) * 490)
+        layouts = ((7, 125, 10.0, len(path)), (8, 175, 14.0, 7682),
+                   (9, 175, 14.0, 7702), (10, 225, 18.0, 12702))
+        for version, size, span, wire_size in layouts:
+            with self.subTest(version=version):
+                # The last byte contains one cell and three zero padding pairs.
+                cells = np.zeros(size * size, dtype=np.uint8)
+                cells[:4] = [0, 1, 2, 3]
+                cells[-1] = 2
+                groups = np.pad(cells, (0, 3)).reshape(-1, 4)
+                packed = (groups * np.array([1, 4, 16, 64], dtype=np.uint8)).sum(axis=1).astype(np.uint8)
+                payload = bytes((ord('M'), version)) + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
+                metadata = (7, 110_000, 2, 3)
+                trailer = struct.pack('<IQII', *metadata) if version >= 9 else b''
+                snapshot = framed(payload + packed.tobytes() + trailer)
+                self.assertEqual(len(snapshot), wire_size)
+                parser = StreamParser()
+                self.assertEqual(parser.feed(snapshot[:5]), [])
+                row, decoded_path = parser.feed(snapshot[5:] + path)
+                self.assertEqual(row[:3], ('map', 42, (1.0, -2.0, 0.25)))
+                self.assertEqual(row[3].shape, (size, size))
+                np.testing.assert_array_equal(row[3].ravel(), cells)
+                self.assertEqual(row[4], span)
+                if version >= 9:
+                    self.assertEqual(row[5], metadata)
+                self.assertEqual(decoded_path, ('path', 42, ((1.0, -2.0),) * 490))
+                self.assertEqual(parser.bad, 0)
+
+    def test_reader_logs_all_v10_snapshots_and_actual_loop_commit(self):
+        def framed(payload):
+            body = struct.pack('<H', len(payload)) + payload
+            return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+
+        def snapshot(snapshot_id, board_us, revision, first_cells):
+            header = b'M\x0a' + struct.pack('<IfffB', 42, 1.0, -2.0, 0.25, 1)
+            grid = bytes([first_cells]) + bytes(12656)
+            return framed(header + grid + struct.pack('<IQII', snapshot_id, board_us, revision, 3))
+
+        def diagnostic(kind, flags, event_id, board_us, revision, snapshot_id):
+            return framed(struct.pack('<2sBBIQIII8f', b'D\x01', kind, flags, event_id, board_us,
+                                      42, revision, snapshot_id, 0.5, 1.0, 0.25,
+                                      0.75, 1.25, 0.5, 0.875, 0.75))
+
+        first = snapshot(7, 110_000, 0, 2)
+        recovering = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 7, 11, 327, 0))
+        resumed = framed(struct.pack('<2sBBBBHH', b'N\x01', 7, 0, 3, 0, 170, 0))
+        chunks = iter([diagnostic(1, 26, 8, 100_000, 0, 6) + first[:83],
+                       first[83:] + diagnostic(2, 16, 9, 120_000, 1, 7) + snapshot(8, 130_000, 1, 12),
+                       recovering + recovering + resumed])
+        window = RealMappingWindow.__new__(RealMappingWindow)
+        window.stop = threading.Event()
+        window.write_lock = threading.Lock()
+        window.map_lock = threading.Lock()
+        window.latest_map = None
+        window.queue = queue.Queue(maxsize=64)
+        window.parser = StreamParser()
+        window.device = Mock()
+        window.device.write.return_value = 10
+
+        def read(_size):
+            data = next(chunks, None)
+            if data is None:
+                window.stop.set()
+                return b''
+            return data
+
+        window.device.read.side_effect = read
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'slam.csv'
+            window.read_loop(SlamDiagnosticLog(path))
+            with path.open(encoding='utf-8', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+
+        self.assertEqual(window.queue.qsize(), 3)
+        self.assertEqual(window.parser.bad, 0)
+        self.assertEqual(window.latest_map[5], (8, 130_000, 1, 3))
+        self.assertEqual([(row['event'], row['navigation_state'], row['navigation_error'],
+                           row['navigation_path_points']) for row in rows[-2:]],
+                         [('navigation', '7', '11', '327'), ('navigation', '3', '0', '170')])
+        rows = rows[:-2]
+        self.assertEqual([row['event'] for row in rows], ['match', 'snapshot', 'loop_commit', 'snapshot'])
+        self.assertEqual([row['scan_id'] for row in rows], ['42'] * 4)
+        self.assertEqual([row['map_revision'] for row in rows], ['0', '0', '1', '1'])
+        self.assertEqual([row['snapshot_id'] for row in rows], ['6', '7', '7', '8'])
+        self.assertEqual([row['board_us'] for row in rows], ['100000', '110000', '120000', '130000'])
+        self.assertEqual(rows[0]['match_result'], 'accepted')
+        self.assertEqual(rows[0]['score'], '0.875')
+        self.assertEqual(rows[0]['before_x_m'], '0.5')
+        self.assertEqual(rows[0]['after_x_m'], '0.75')
+        self.assertEqual(rows[-1]['occupied_added'], '1')
+        self.assertEqual(rows[-1]['occupied_removed'], '1')
 
     def test_obstacle_boxes_use_closed_cells(self):
         mask = np.zeros((8, 8), dtype=bool)

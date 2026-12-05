@@ -25,21 +25,17 @@
 #define VISION_PERIOD_US 40000ULL
 /** @brief 下发开始命令后延迟该时间再使用视觉数据（微秒）。 */
 #define VISION_START_DELAY_US 300000ULL
-/** @brief 底盘线速度 / 角速度上限，为基础值（0.12 / 0.55 / 0.28）的 1.5 倍。
- *         注意：STM32 侧 app_navigation_motion.c 的收帧限幅为 0.55/2.40，
- *         这里的值不会被底盘丢弃。 */
+/** @brief 底盘线速度 / 角速度上限（STM32 侧 app_navigation_motion.c 收帧限幅为 1.05 / 4.50）。 */
 #define VISION_V_MAX 0.18f
-#define VISION_W_MAX 0.825f
+#define VISION_W_MAX 1.65f
 /** @brief 丢失目标时的原地搜索角速度。 */
-#define VISION_SEARCH_W 0.42f
+#define VISION_SEARCH_W 0.84f
 
 /** @brief 雷达测距的最远距离（米）。 */
-#define VISION_CLEARANCE_SCAN 0.35f
-/** @brief 车体中心到墙的距离小于该值即停车（米）。
- *         返回值是“车体中心到障碍”的距离，车头前边缘还要再往前约 12.5 cm，
- *         所以 0.12 对应车头距墙 / 蓝纸约 24.5 cm，满足警戒距离小于 30 cm。
- *         改动时记住：车头距离 = 本值 + 0.125。 */
-#define VISION_CLEARANCE_MIN 0.12f
+#define VISION_CLEARANCE_SCAN 0.525f
+/** @brief 车体足迹沿车头方向可前进距离小于该值即停车（米）。
+ *         本值原为 0.12 m，现放大为 1.5 倍即 0.18 m。 */
+#define VISION_CLEARANCE_MIN 0.18f
 
 /** @brief 最近一次雷达测得的可前进距离，仅用于调试观察。 */
 float g_vision_clearance = 0.0f;

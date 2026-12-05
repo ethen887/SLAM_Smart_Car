@@ -9,6 +9,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 
+#define NAV_BODY_RADIUS_M 0.05f /**< 导航碰撞检测使用的车体内切半径。 */
+#define NAV_OBSTACLE_MARGIN_M 0.015f /**< 车体足迹以外的额外软代价膨胀。 */
+
 /** @brief 与 Nav2 Costmap2D 一致的栅格代价值。 */
 enum {
     NAV_COST_FREE = 0,        /**< 空闲格。 */
@@ -32,6 +35,10 @@ typedef struct {
     float cost_scaling_factor;  /**< 内切半径外的代价指数衰减系数，单位为 1/米。 */
     bool inflate_unknown;       /**< 允许普通膨胀代价覆盖未知格。关闭时仍可写入 253 或 254。 */
     bool inflate_around_unknown; /**< 把未知格也作为距离变换的膨胀种子。 */
+    bool limit_inflation_to_radius; /**< 仅给实际距离在膨胀半径内的格子增加代价。 */
+    bool (*is_cleared)(int gx, int gy, void *ctx); /**< 可选，临时取消已确认空闲的占据种子。 */
+    void *clear_ctx;
+    bool soft_inflate_around_unknown; /**< 未知区边缘仅增加通行代价，允许已观测的窄段通过。 */
 } NavCostmapConfig;
 
 /** @brief 膨胀算法使用的调用方预分配工作区，各数组互不重叠。 */

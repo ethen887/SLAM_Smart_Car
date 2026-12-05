@@ -7,7 +7,7 @@
  * @file sdram.h
  * @brief 片外 SDRAM（W9825G6KH-6，32 MB）的初始化与上电自检。
  *
- * @details 栅格地图（1.08 MB）存放在 SDRAM 起始地址 0x68000000。
+ * @details 栅格地图缓冲区存放在 SDRAM 起始地址 0x68000000。
  *          SDRAM 控制器由 FSP 的 SDRAM 配置（configuration.xml 中
  *          config.bsp.fsp.sdram.*）参数化，但 FSP 只提供 R_BSP_SdramInit()，
  *          不会自动调用，必须由应用在第一次访问 0x68000000 之前显式初始化。

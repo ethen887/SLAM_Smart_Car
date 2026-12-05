@@ -61,8 +61,13 @@ static unsigned travel_cost(const Search *search, int cell)
     int y = cell / width;
     if (x == 0 || x == width - 1 || y == 0 || y == search->map->height - 1)
         return NAV_COST_LETHAL;
-    unsigned value = search->map->costs[cell];
-    if (value < NAV_COST_INSCRIBED) return COST_NEUTRAL + 4 * value / 5;
+    const uint8_t value = search->map->costs[cell];
+    if (value < NAV_COST_INSCRIBED) {
+        if (search->config->allow_cell && !search->config->allow_cell(x, y, value, search->config->cell_context)) {
+            return NAV_COST_LETHAL;
+        }
+        return COST_NEUTRAL + 4U * value / 5U;
+    }
     if (value == NAV_COST_UNKNOWN && search->config->allow_unknown) return NAV_COST_LETHAL - 1;
     return NAV_COST_LETHAL;
 }
@@ -223,7 +228,7 @@ static float interpolate(float a, float b, float offset)
  * @param[in] cell 开始回溯的目标格线性下标。
  * @param[out] out 以格为单位的反向路径。成功时才填写有效点数。
  * @return 提取成功、无路、取消或路径容量不足对应的状态。
- * @details 在有效势场内按半格步长沿双线性插值梯度移动。遇到势场边界或振荡时，
+ * @details 在有效势场内按半格步长沿双线性插值梯度移动。遇到势场边界、振荡或相邻梯度抵消时，
  *          回退到八邻域内势值更低的格子。
  */
 static NavPlanResult extract_path(const Search *search, int seed, int cell, NavPath *out)
@@ -259,6 +264,23 @@ static NavPlanResult extract_path(const Search *search, int seed, int cell, NavP
                 if (pot[neighbor] >= POT_HIGH) use_grid = true;
             }
         }
+        if (!use_grid) {
+            Gradient a, b, c, d;
+            gradient(search, cell, &a);
+            gradient(search, cell + 1, &b);
+            gradient(search, cell + width, &c);
+            gradient(search, cell + width + 1, &d);
+            const float x = interpolate(interpolate(a.x, b.x, dx), interpolate(c.x, d.x, dx), dy);
+            const float y = interpolate(interpolate(a.y, b.y, dx), interpolate(c.y, d.y, dx), dy);
+            const double magnitude = hypot(x, y);
+            if (magnitude > 0.0) {
+                const float step = (float)(0.5 / magnitude);
+                dx += x * step;
+                dy += y * step;
+            } else {
+                use_grid = true;
+            }
+        }
         if (use_grid) {
             if (lowest == cell) return NAV_PLAN_NO_PATH;
             cell = lowest;
@@ -266,19 +288,6 @@ static NavPlanResult extract_path(const Search *search, int seed, int cell, NavP
             dy = 0;
             continue;
         }
-
-        Gradient a, b, c, d;
-        gradient(search, cell, &a);
-        gradient(search, cell + 1, &b);
-        gradient(search, cell + width, &c);
-        gradient(search, cell + width + 1, &d);
-        float x = interpolate(interpolate(a.x, b.x, dx), interpolate(c.x, d.x, dx), dy);
-        float y = interpolate(interpolate(a.y, b.y, dx), interpolate(c.y, d.y, dx), dy);
-        double magnitude = hypot(x, y);
-        if (magnitude <= 0.0) return NAV_PLAN_NO_PATH;
-        float step = (float)(0.5 / magnitude);
-        dx += x * step;
-        dy += y * step;
         if (dx > 1) { ++cell; dx -= 1; }
         if (dx < -1) { --cell; dx += 1; }
         if (dy > 1) { cell += width; dy -= 1; }

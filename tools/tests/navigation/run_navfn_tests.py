@@ -11,8 +11,7 @@ reference = root / "Reference_Project/navigation2-main/nav2_navfn_planner"
 nav = ra / "Navigation"
 app = ra / "Application"
 includes = [
-    nav, app, ra / "Device",
-    root / "Renesas/TinySLAM/4.LSLidar-stm32/src/Algorithm",
+    nav, app, ra / "Device", ra / "Slam",
     reference / "include",
 ]
 

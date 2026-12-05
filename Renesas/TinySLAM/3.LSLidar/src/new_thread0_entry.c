@@ -18,6 +18,25 @@
 #include <string.h>
 #include <stdio.h>
 
+/** @brief 低优先级 SLAM 后端闭环任务栈与控制块。 */
+static StaticTask_t slam_backend_tcb;
+static StackType_t slam_backend_stack[2048];
+static TaskHandle_t slam_backend_handle;
+
+/**
+ * @brief 低优先级 FreeRTOS 后台任务：按需执行回环检测、2D 位姿图优化与 Back Map 重绘。
+ */
+static void slam_backend_task(void *pvParameters)
+{
+    (void)pvParameters;
+    for (;;) {
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(50));
+        if (App_BuildMap_BackendHasWork()) {
+            (void)App_BuildMap_BackendStep();
+        }
+    }
+}
+
 /**
  * @brief 主入口：建图 → 自主导航 → 终点视觉，三段靠 g_navigation_state 切换。
  *
@@ -48,7 +67,7 @@ void new_thread0_entry(void *pvParameters)
     (void)pvParameters;
 
     /* 片外 SDRAM 必须在第一次访问 0x68000000 之前初始化：
-     * 栅格地图（1.08 MB）就放在那里，App_BuildMap_Init() 会立刻 memset 整块空间。
+     * 栅格地图缓冲区就放在那里，App_BuildMap_Init() 会初始化地图与工作区。
      * 自检不通就停在这里，避免后续对 0x68000000 的写入出错。 */
     if (!sdram_init()) {
         for (;;) {
@@ -72,6 +91,16 @@ void new_thread0_entry(void *pvParameters)
     App_Navigation_Init();
     App_Vision_Init();
 
+    // 启动低优先级 SLAM 后台闭环与图优化重绘任务
+    slam_backend_handle = xTaskCreateStatic(
+        slam_backend_task,
+        "slam_backend",
+        (uint32_t)(sizeof(slam_backend_stack) / sizeof(StackType_t)),
+        NULL,
+        tskIDLE_PRIORITY,
+        slam_backend_stack,
+        &slam_backend_tcb);
+
     unsigned map_divider = 0;
     TickType_t last_wake = xTaskGetTickCount();
 
@@ -84,17 +113,38 @@ void new_thread0_entry(void *pvParameters)
         uint32_t k230_snapshot = k230_data_snapshot();
         taskEXIT_CRITICAL();
 
-        // 底层解析：雷达解析内部会顺带更新建图，测距数据由此产生
+        // 底层解析：
+        // - NAV_IDLE：建图态，执行完整 SLAM 建图与关键帧产出；
+        // - NAV_RUNNING：导航实时更新态，仅在高置信平稳帧更新主地图中的新旧障碍；
+        // - 其余待机/预览/准备/恢复/视觉态：严格冻结地图（防止弯腰拔 USB 线把人手/腿写进主地图）。
         Stm32_Data_Process(stm32_snapshot);
-        LiDar_Data_Process(lidar_snapshot);
+        bool mapping = (g_navigation_state == NAV_IDLE);
+        if (mapping) {
+            App_BuildMap_SetLocalizationMode(false);
+        } else if (g_navigation_state == NAV_RUNNING) {
+            App_BuildMap_SetNavLiveUpdateMode(true);
+        } else {
+            App_BuildMap_SetLocalizationMode(true);
+        }
+        LiDar_Data_Process(lidar_snapshot, mapping);
         K230_Data_Process(k230_snapshot);
 
+        // 建图态下前台提交已重绘的 Back Map，并按需唤醒低优先级后端任务
+        if (g_navigation_state == NAV_IDLE) {
+            (void)App_BuildMap_CommitBackend();
+            if (slam_backend_handle != NULL && App_BuildMap_BackendHasWork()) {
+                xTaskNotifyGive(slam_backend_handle);
+            }
+        }
+
+        // 激光匹配期间 DMA 仍在接收底盘反馈。控制前把这批新帧也纳入位姿历史。
+        Stm32_Data_Process(stm32_data_snapshot());
         // 视觉先跑、导航后跑，避免导航在切到视觉的周期多压制一次制动
         App_Vision_Poll();
         App_Navigation_Poll();
 
         // 地图快照只用于电脑端显示，拔掉 USB 后这次调用会直接返回失败，不阻塞
-        if (++map_divider >= 10) {
+        if (++map_divider >= 12) {
             map_divider = 0;
             App_BuildMap_PublishSnapshot();
         }

@@ -3,8 +3,8 @@
 #include "queue.h"
 #include <string.h>
 
-#define USB_TX_CAPACITY 32768U
-#define USB_TX_CHUNK 2048U
+#define USB_TX_CAPACITY 40960U
+#define USB_TX_CHUNK 4096U
 #define USB_EVENT_COUNT 32U
 #define USB_TASK_STACK_WORDS 2048U
 

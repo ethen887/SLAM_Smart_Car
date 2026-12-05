@@ -3,7 +3,6 @@
 #include "app_navigation.h"
 #include "link_stm32.h"
 #include "frame_tail.h"
-#include "pose_timing.h"
 #include <string.h>
 #include "gpt.h"
 #include "hal_data.h"
@@ -19,6 +18,8 @@ volatile uint32_t g_stm32_blocks_overwritten;
 volatile uint32_t g_stm32_remote_frames, g_stm32_remote_press_id;
 #define POSE_HISTORY_SIZE 128U
 #define POSE_MAX_AGE_US 500000ULL
+/* Chassis samples at 10 ms. Reject interpolation across extended odometry loss. */
+#define MAPPING_POSE_MAX_GAP_US 30000ULL
 /* Must match UART0 in configuration.xml (8N1). */
 #define STM32_UART_BAUD 115200U
 static TimedPose pose_history[POSE_HISTORY_SIZE];
@@ -30,7 +31,21 @@ static size_t stm32_tail_len;
 bool stm32_pose_at(uint64_t receive_us, Stm32PoseDef *pose)
 {
     if (pose == NULL || !g_timestamp_ready) return false;
-    return pose_history_at(pose_history, POSE_HISTORY_SIZE, pose_count, receive_us, POSE_MAX_AGE_US, pose);
+    return pose_history_predict_at(pose_history, POSE_HISTORY_SIZE, pose_count,
+                                   receive_us, POSE_MAX_AGE_US, 60000ULL, pose);
+}
+
+PoseLookupResult stm32_pose_bracket(uint64_t receive_us, Stm32PoseDef *pose)
+{
+    if (!g_timestamp_ready) return POSE_LOOKUP_UNAVAILABLE;
+    return pose_history_bracket(pose_history, POSE_HISTORY_SIZE, pose_count,
+                                receive_us, MAPPING_POSE_MAX_GAP_US, pose);
+}
+
+OdomMotionStatus stm32_odom_motion(uint64_t now_us, uint64_t max_age_us, OdomMotion *out)
+{
+    if (!g_timestamp_ready) return ODOM_MOTION_STALE;
+    return pose_history_motion(pose_history, POSE_HISTORY_SIZE, pose_count, now_us, max_age_us, out);
 }
 
 uint32_t stm32_data_snapshot(void) { return stm32_written; }
