@@ -157,6 +157,8 @@ typedef struct {
     uint32_t nav_last_near_probe_scan;
     uint16_t nav_recovery_slot;
     Pose nav_recovery_best_pose;
+    Pose nav_recovery_best_transform; /**< 以候选扫描当时的里程计计算，供后续帧复核。 */
+    float nav_recovery_best_hit_ratio;
     float nav_recovery_best_score, nav_recovery_alternate_score;
     uint16_t pending_count;        /**< 后台运行期间暂存的增量扫描数量。 */
     bool pending_overflow;         /**< 后台运行期间增量扫描缓存是否溢出。 */

@@ -396,6 +396,24 @@ static void test_board_slam_adapter(void)
     assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta - shifted_yaw) < 0.05f);
     assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
     sim_moved_box_present = false;
+
+    /* 只有航向明显偏差时先比对停车点周围八个航向区，再用独立一圈复核。 */
+    App_BuildMap_ResetScanAccum();
+    const float turn_yaw = shifted_yaw + 0.76f;
+    const uint32_t before_local_fix = g_slam_pose_revision;
+    bool queued_local_confirmation = false;
+    for (unsigned k = 0U; k < 15U && g_slam_pose_revision == before_local_fix; ++k) {
+        feed_n10_turn(-1.45f, -1.0f, turn_yaw, -0.80f, -0.92f, 0.06f);
+        if (last_diagnostic[96] == SLAM_MATCH_SECTOR && last_diagnostic[100] == SLAM_DECISION_WAIT_CONFIRM) {
+            assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+            queued_local_confirmation = true;
+        }
+    }
+    assert(queued_local_confirmation && g_slam_pose_revision == before_local_fix + 1U);
+    assert(last_diagnostic[96] == SLAM_MATCH_WIDE_CONFIRM && last_diagnostic[97] == SLAM_DECISION_ACCEPTED);
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta - turn_yaw) < 0.05f);
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
 }
 
 int main(void)
