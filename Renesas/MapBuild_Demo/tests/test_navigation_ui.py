@@ -63,7 +63,7 @@ class NavigationUITest(unittest.TestCase):
             self.assertIn('自主恢复中', window.nav_status.get())
             self.assertIn('未找到通往终点的路线', window.nav_status.get())
             for error, reason in ((2, '等待有效地图位姿'), (11, '底盘里程计缺失或超时'),
-                                  (12, '等待足够的里程计样本'), (13, '等待车身停稳')):
+                                  (12, '等待足够的里程计样本'), (13, '等待车身停稳'), (14, '等待新的雷达观测')):
                 window.queue.put(('navigation', 7, 0, NAV_RECOVERING, error, 2, 1))
                 window.tick()
                 self.assertIn(reason, window.nav_status.get())

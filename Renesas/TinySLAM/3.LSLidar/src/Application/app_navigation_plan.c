@@ -49,7 +49,7 @@ static bool is_static_cleared(int gx, int gy, void *ctx)
     return NavLocalMap_IsStaticCleared(ctx, gx, gy);
 }
 
-static NavFootprint check_static_footprint(float x, float y, bool include_local)
+static NavFootprint check_static_footprint(float x, float y, bool include_local, bool known_only)
 {
     const Map *map = &g_build_map;
     float gx = (x - map->c.origin_x) / map->c.resolution;
@@ -58,6 +58,8 @@ static NavFootprint check_static_footprint(float x, float y, bool include_local)
         gx >= map->c.width || gy >= map->c.height) return NAV_FOOTPRINT_OUTSIDE;
 
     int cx = (int)gx, cy = (int)gy;
+    const Cell *center = &map->cells[cy * map->c.width + cx];
+    if (known_only && (!center->observed || !isfinite(center->log_odds))) return NAV_FOOTPRINT_BLOCKED;
     const float radius_cells = NAV_BODY_RADIUS_M / map->c.resolution;
     const float radius_sq = radius_cells * radius_cells;
     int r = (int)ceilf(radius_cells);
@@ -125,7 +127,7 @@ uint8_t App_NavigationPlan_QueryFusedCost(float x, float y)
         const uint8_t cost = NavLocalMap_GetFusedCost(&g_nav_local_map, x, y, &in_window);
         if (in_window) return cost;
     }
-    const NavFootprint fp = check_static_footprint(x, y, g_nav_dynamic_avoid_enabled);
+    const NavFootprint fp = check_static_footprint(x, y, g_nav_dynamic_avoid_enabled, false);
     if (fp == NAV_FOOTPRINT_OUTSIDE) return NAV_COST_UNKNOWN;
     if (fp == NAV_FOOTPRINT_BLOCKED) return NAV_COST_INSCRIBED;
     return NAV_COST_FREE;
@@ -137,9 +139,9 @@ uint8_t App_NavigationPlan_QueryDynamicCost(float x, float y)
     return NavLocalMap_GetDynamicCost(&g_nav_local_map, x, y);
 }
 
-static NavFootprint check_footprint(float x, float y, bool include_local)
+static NavFootprint check_footprint(float x, float y, bool include_local, bool known_only)
 {
-    const NavFootprint fp = check_static_footprint(x, y, include_local);
+    const NavFootprint fp = check_static_footprint(x, y, include_local, known_only);
     if (fp != NAV_FOOTPRINT_CLEAR) return fp;
     if (include_local &&
         NavLocalMap_GetDynamicCost(&g_nav_local_map, x, y) >= NAV_COST_INSCRIBED) {
@@ -150,20 +152,20 @@ static NavFootprint check_footprint(float x, float y, bool include_local)
 
 NavFootprint App_NavigationPlan_CheckFootprint(float x, float y)
 {
-    return check_footprint(x, y, g_nav_dynamic_avoid_enabled);
+    return check_footprint(x, y, g_nav_dynamic_avoid_enabled, false);
 }
 
-static NavFootprint check_segment(float x, float y, float to_x, float to_y, bool include_local)
+static NavFootprint check_segment(float x, float y, float to_x, float to_y, bool include_local, bool known_only)
 {
-    NavFootprint check = check_footprint(x, y, include_local);
+    NavFootprint check = check_footprint(x, y, include_local, known_only);
     if (check != NAV_FOOTPRINT_CLEAR) return check;
-    check = check_footprint(to_x, to_y, include_local);
+    check = check_footprint(to_x, to_y, include_local, known_only);
     if (check != NAV_FOOTPRINT_CLEAR) return check;
     float dx = to_x - x, dy = to_y - y;
     unsigned samples = (unsigned)ceilf(hypotf(dx, dy) / (BUILD_MAP_RESOLUTION * 0.5f));
     for (unsigned i = 1; i < samples; ++i) {
         float t = (float)i / (float)samples;
-        check = check_footprint(x + t * dx, y + t * dy, include_local);
+        check = check_footprint(x + t * dx, y + t * dy, include_local, known_only);
         if (check != NAV_FOOTPRINT_CLEAR) return check;
     }
     return NAV_FOOTPRINT_CLEAR;
@@ -171,17 +173,26 @@ static NavFootprint check_segment(float x, float y, float to_x, float to_y, bool
 
 NavFootprint App_NavigationPlan_CheckSegment(float x, float y, float to_x, float to_y)
 {
-    return check_segment(x, y, to_x, to_y, g_nav_dynamic_avoid_enabled);
+    return check_segment(x, y, to_x, to_y, g_nav_dynamic_avoid_enabled, false);
+}
+
+NavFootprint App_NavigationPlan_CheckKnownSegment(float x, float y, float to_x, float to_y)
+{
+    bool from_local, to_local;
+    NavLocalMap_GetFusedCost(&g_nav_local_map, x, y, &from_local);
+    NavLocalMap_GetFusedCost(&g_nav_local_map, to_x, to_y, &to_local);
+    if (!from_local || !to_local) return NAV_FOOTPRINT_BLOCKED;
+    return check_segment(x, y, to_x, to_y, true, true);
 }
 
 /** @brief 检查路径各段，包括精确起终点（支持静态单层或融合层模式）。 */
 static NavFootprint path_clear_mode(const NavPath *path, bool include_local)
 {
-    NavFootprint check = check_footprint(path->points[0].x, path->points[0].y, include_local);
+    NavFootprint check = check_footprint(path->points[0].x, path->points[0].y, include_local, false);
     for (int i = 1; i < path->count; ++i) {
         if (check != NAV_FOOTPRINT_CLEAR) break;
         const NavPathPoint *a = &path->points[i - 1], *b = &path->points[i];
-        check = check_segment(a->x, a->y, b->x, b->y, include_local);
+        check = check_segment(a->x, a->y, b->x, b->y, include_local, false);
     }
     return check;
 }
@@ -257,7 +268,8 @@ NavPlanResult App_NavigationPlan_CreateWithLocal(float x, float y, bool include_
     }
 
     ensure_vel_config();
-    if (!NavVelocityProfile_Build(path, &costmap_view, &g_nav_vel_config, &g_nav_profile)) {
+    /* 障碍代价用于选路和校核足迹，已选路线按曲率生成速度，前方净空由在线跟踪检查。 */
+    if (!NavVelocityProfile_Build(path, NULL, &g_nav_vel_config, &g_nav_profile)) {
         path->count = 0;
         return NAV_PLAN_INVALID_INPUT;
     }

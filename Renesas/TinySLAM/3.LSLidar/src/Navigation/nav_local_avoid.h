@@ -37,12 +37,13 @@ typedef enum {
     NAV_AVOID_ACTION_DRIVE = 1,        /**< 使用输出速度 (v, w)（含正向绕行与负向倒车）。 */
     NAV_AVOID_ACTION_BRAKE = 2,        /**< 直接下发底盘制动。 */
     NAV_AVOID_ACTION_REPLAN = 3,       /**< 请求融合局部障碍的全局重规划。 */
-    NAV_AVOID_ACTION_BLOCKED = 4       /**< 局部脱困阶段结束，交给应用层制动等待和重规划。 */
+    NAV_AVOID_ACTION_BLOCKED = 4,      /**< 局部脱困阶段结束，交给应用层制动等待和重规划。 */
+    NAV_AVOID_ACTION_BYPASS = 5        /**< 停车距离外已有障碍，可减速搜索连续绕行路线。 */
 } NavAvoidAction;
 
 /** @brief 动态避障控制器参数。 */
 typedef struct {
-    float corridor_lookahead_m;   /**< 全局路径前向占据检测走廊的最大长度（m）。 */
+    float corridor_lookahead_m;   /**< 已脱离正常跟踪时用于判断通路是否恢复的前瞻长度（m）。 */
     float rejoin_lookahead_m;     /**< 绕行回归参考路径的最小前瞻弧长（m）。 */
     float max_rejoin_search_m;    /**< 回归点被占时继续沿路径前搜的最大弧长（m）。 */
     float avoid_max_linear_mps;   /**< 局部绕行最高线速度（m/s）。 */
@@ -66,6 +67,7 @@ typedef struct {
     float backup_min_dist_m;      /**< 单次倒车至少退出的安全距离（m）。 */
     float backup_max_dist_m;      /**< 单次倒车最大回退距离上限（m）。 */
     float backup_max_time_s;      /**< 单次倒车最长持续时间上限（s）。 */
+    float route_replan_settle_s;  /**< 路线受阻后重规划前的停车确认时间（s）。 */
     float scan_settle_s;          /**< 倒车停稳后静置重扫雷达的时间（s）。 */
     float stall_timeout_s;        /**< 有速度指令但车体几乎不动时判定物理卡死的超时（s）。 */
     float progress_reset_m;       /**< 正常前行超过该距离后清零连续重规划计数（m）。 */
@@ -92,6 +94,7 @@ typedef struct {
     float backup_timer_s;
     float backup_settle_timer_s;
     bool recovery_checked;         /**< 当前受阻阶段已尝试回退，留给重规划处理。 */
+    bool route_replan;              /**< 当前制动由前方原路线被占用触发。 */
     float scan_timer_s;
     float stall_ref_x;
     float stall_ref_y;
@@ -109,6 +112,7 @@ typedef struct {
     NavAvoidMode mode;
     float v;
     float w;
+    float first_blocked_s; /**< 首个受阻位置的路径累计弧长，仅 BYPASS 使用。 */
 } NavAvoidOutput;
 
 /**

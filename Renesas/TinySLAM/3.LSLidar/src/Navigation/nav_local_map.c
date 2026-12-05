@@ -290,6 +290,7 @@ static void observe_static_clear(NavLocalMap *lm, int lx, int ly, int idx, uint1
     lm->last_clear_ms[idx] = now_ms;
     if (*count < STATIC_CLEAR_CONFIRMATIONS && ++*count == STATIC_CLEAR_CONFIRMATIONS) {
         lm->static_dirty = true;
+        lm->clearance_revision++;
     }
 }
 
@@ -308,7 +309,11 @@ static void raytrace_clear(NavLocalMap *lm, int x0, int y0, int x1, int y1, uint
             observe_static_clear(lm, x0, y0, idx, now_ms);
             if (lm->hit_conf[idx] > 0U &&
                 (uint16_t)(now_ms - lm->last_hit_ms[idx]) >= RECENT_HIT_TIMEOUT_MS) {
-                lm->hit_conf[idx] = (lm->hit_conf[idx] > dec) ? (uint8_t)(lm->hit_conf[idx] - dec) : 0U;
+                const uint8_t old_conf = lm->hit_conf[idx];
+                lm->hit_conf[idx] = (old_conf > dec) ? (uint8_t)(old_conf - dec) : 0U;
+                if (old_conf >= lm->cfg.confirm_threshold && lm->hit_conf[idx] < lm->cfg.confirm_threshold) {
+                    lm->clearance_revision++;
+                }
                 lm->dyn_dirty = true;
             }
         }
@@ -417,6 +422,30 @@ uint8_t NavLocalMap_GetDynamicCost(const NavLocalMap *lm, float x, float y)
     int lx = 0, ly = 0;
     if (!world_to_local(lm, x, y, &lx, &ly)) return NAV_COST_FREE;
     return lm->dyn_cost[ly * NAV_LOCAL_MAP_SIZE + lx];
+}
+
+bool NavLocalMap_HasConfirmedObstacle(const NavLocalMap *lm, float x, float y)
+{
+    int lx, ly;
+    if (!world_to_local(lm, x, y, &lx, &ly)) return false;
+    const int idx = ly * NAV_LOCAL_MAP_SIZE + lx;
+    if (lm->static_cost[idx] == NAV_COST_UNKNOWN) return false;
+    if (lm->static_cost[idx] >= NAV_COST_INSCRIBED) return true;
+    if (lm->dyn_cost[idx] < NAV_COST_INSCRIBED) return false;
+
+    const int radius = lm->kernel_r;
+    const int side = 2 * radius + 1;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        const int y_cell = ly + dy;
+        if (y_cell < 0 || y_cell >= NAV_LOCAL_MAP_SIZE) continue;
+        for (int dx = -radius; dx <= radius; ++dx) {
+            const int x_cell = lx + dx;
+            if (x_cell < 0 || x_cell >= NAV_LOCAL_MAP_SIZE) continue;
+            if (lm->kernel[(dy + radius) * side + dx + radius] >= NAV_COST_INSCRIBED &&
+                lm->hit_conf[y_cell * NAV_LOCAL_MAP_SIZE + x_cell] >= lm->cfg.confirm_threshold) return true;
+        }
+    }
+    return false;
 }
 
 uint8_t NavLocalMap_GetFusedCost(const NavLocalMap *lm, float x, float y, bool *in_window)

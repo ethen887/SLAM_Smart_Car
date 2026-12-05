@@ -48,6 +48,9 @@ NavFootprint App_NavigationPlan_CheckFootprint(float x, float y);
 /** @brief 按半格间距检查两点及之间的车体足迹，坐标单位为米。 */
 NavFootprint App_NavigationPlan_CheckSegment(float x, float y, float to_x, float to_y);
 
+/** @brief 检查行驶中接入的线段，要求处于实时窗口内且已经建图观测。 */
+NavFootprint App_NavigationPlan_CheckKnownSegment(float x, float y, float to_x, float to_y);
+
 /**
  * @brief 从当前车体位姿规划到地图点 (x, y)，并检查各段足迹。
  * @param[in] x 目标横坐标，单位为米。

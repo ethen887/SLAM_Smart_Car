@@ -92,7 +92,7 @@ static void feed_n10_turn(float true_x, float true_y, float true_yaw,
             pts[i].distance = (uint16_t)(dist_m * 1000.0f);
         }
         Stm32PoseDef sp = {.timestamp = 1000U, .x = odom_x, .y = odom_y, .yaw = odom_yaw};
-        App_BuildMap_OnPoints(pts, POINT_PER_PACK, &sp);
+        App_BuildMap_OnPoints(pts, POINT_PER_PACK, &sp, gpt_get_timestamp_us());
     }
 }
 
@@ -169,22 +169,22 @@ int main(void)
     assert(g_build_map.c.width == 450 && g_build_map.c.height == 450);
     assert(g_build_map.c.resolution > 0.0399f && g_build_map.c.resolution < 0.0401f);
     assert(g_build_map.c.origin_x == -9.0f && g_build_map.c.origin_y == -9.0f);
-    App_BuildMap_OnPoints(&point, 1, NULL);
+    App_BuildMap_OnPoints(&point, 1, NULL, gpt_get_timestamp_us());
     assert(g_build_map_skipped_no_pose == 1 && g_build_map_frames == 0);
     g_robot_pose_valid = true;
     Stm32PoseDef pose = {0};
-    App_BuildMap_OnPoints(&point, 1, &pose);
+    App_BuildMap_OnPoints(&point, 1, &pose, gpt_get_timestamp_us());
     assert(g_build_map_frames == 1);
     assert(g_build_map_cells[hit_index].observed);
     assert(g_build_map_cells[hit_index].log_odds > 0);
     assert(g_build_map_cells[center_row + center_x + 6U].log_odds < 0);
     /* A hit in the expanded band is recorded as occupied at the original resolution. */
     const OnePointDef far_hit = {0, 8020};
-    App_BuildMap_OnPoints(&far_hit, 1, &pose);
+    App_BuildMap_OnPoints(&far_hit, 1, &pose, gpt_get_timestamp_us());
     assert(g_build_map_cells[center_row + center_x + 200U].log_odds > 0.0f);
     /* A return past +9 m clears the ray up to the boundary without fabricating a wall. */
     const OnePointDef outside = {0, 10000};
-    App_BuildMap_OnPoints(&outside, 1, &pose);
+    App_BuildMap_OnPoints(&outside, 1, &pose, gpt_get_timestamp_us());
     const Cell edge = g_build_map_cells[center_row + BUILD_MAP_WIDTH - 1U];
     assert(edge.observed && edge.log_odds < 0);
 
@@ -192,10 +192,10 @@ int main(void)
      * a clockwise-positive N10 angle advances from 0 to 90 degrees. */
     App_BuildMap_Init();
     OnePointDef wall = {0, 500};
-    App_BuildMap_OnPoints(&wall, 1, &pose);
+    App_BuildMap_OnPoints(&wall, 1, &pose, gpt_get_timestamp_us());
     pose.yaw = 1.57079632679f;
     wall.angle = 9000;
-    App_BuildMap_OnPoints(&wall, 1, &pose);
+    App_BuildMap_OnPoints(&wall, 1, &pose, gpt_get_timestamp_us());
     assert(g_build_map_frames == 2);
     assert(g_build_map_cells[hit_index].log_odds > 1.6f);
     for (unsigned y = center_y; y < center_y + 4U; ++y) {
@@ -228,7 +228,7 @@ int main(void)
     assert(((snapshot[23 + snap_index / 4U] >> ((snap_index % 4U) * 2U)) & 3U) == 2U);
     /* A snapshot reuses marks; the next map update must clear them again. */
     float previous = g_build_map_cells[hit_index].log_odds;
-    App_BuildMap_OnPoints(&wall, 1, &pose);
+    App_BuildMap_OnPoints(&wall, 1, &pose, gpt_get_timestamp_us());
     assert(g_build_map_cells[hit_index].log_odds > previous);
 
     Cell cells[49] = {0}; uint8_t marks[49], closed[49], scratch[49]; Map map;
@@ -283,7 +283,7 @@ int main(void)
     App_BuildMap_Init();
     pose = (Stm32PoseDef){.x = 7.0f, .y = -5.0f, .yaw = 0};
     g_lidar_offset_x_m = 0.5f;
-    App_BuildMap_OnPoints(&point, 1, &pose);
+    App_BuildMap_OnPoints(&point, 1, &pose, gpt_get_timestamp_us());
     assert(g_build_map_cells[hit_index].log_odds > 0);
     App_BuildMap_PublishSnapshot();
     float x, y;

@@ -66,6 +66,7 @@ typedef struct {
     void *static_ctx;
     uint32_t last_rebuild_ms;
     uint32_t last_lidar_update_ms;
+    uint32_t clearance_revision; /**< 有射线证实原占据栅格开始畅通时递增。 */
     int kernel_r;
     uint8_t kernel[(2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1) * (2 * NAV_LOCAL_MAP_MAX_KERNEL_R + 1)];
     uint8_t hit_conf[NAV_LOCAL_MAP_CELLS];
@@ -144,6 +145,9 @@ bool NavLocalMap_IsStaticCleared(const NavLocalMap *lm, int gx, int gy);
  * @return 动态代价值；未命中或超出局部窗口返回 NAV_COST_FREE。
  */
 uint8_t NavLocalMap_GetDynamicCost(const NavLocalMap *lm, float x, float y);
+
+/** @brief 查询该处车体是否会与已知静态障碍或重复命中的动态障碍相交。 */
+bool NavLocalMap_HasConfirmedObstacle(const NavLocalMap *lm, float x, float y);
 
 /**
  * @brief 查询世界坐标 (x, y) 处的融合代价值（max(static, dynamic)）。

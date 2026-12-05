@@ -101,9 +101,10 @@ bool App_BuildMap_GetRobotPose(Pose *pose);
  * @param[in] pose 该批点云对应的全局地图位姿。
  * @param[in] rays 相对当前车体/雷达航向的射线数组。
  * @param[in] count 有效射线数。
+ * @param[in] observed_at_us 雷达点包在板端的接收时间。
  * @param[in] ctx 调用方上下文。
  */
-typedef void (*AppBuildMapRayObserver)(Pose pose, const Ray *rays, int count, void *ctx);
+typedef void (*AppBuildMapRayObserver)(Pose pose, const Ray *rays, int count, uint64_t observed_at_us, void *ctx);
 
 /**
  * @brief 注册雷达射线只读观察回调，不改变建图与纯定位冻结策略。
@@ -117,7 +118,8 @@ void App_BuildMap_SetRayObserver(AppBuildMapRayObserver observer, void *ctx);
  * @param[in] points 雷达解析后的点数组。
  * @param[in] count 数组中有效点的数量。
  * @param[in] pose 按 RA 侧 DMA 接收时间匹配的位姿；无可用位姿时传 NULL。
+ * @param[in] observed_at_us 雷达点包在板端的接收时间。
  */
-void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *pose);
+void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *pose, uint64_t observed_at_us);
 
 #endif

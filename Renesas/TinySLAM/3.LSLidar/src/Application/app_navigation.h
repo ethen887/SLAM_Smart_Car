@@ -25,7 +25,8 @@ typedef enum {
     NAV_OK = 0, NAV_BAD_STATE = 1, NAV_NO_POSE = 2, NAV_FULL = 3,
     NAV_OBSTACLE = 5, NAV_START_MOVED = 6, NAV_TRANSPORT = 7,
     NAV_BOUNDARY = 8, NAV_NO_ROUTE = 9, NAV_PLAN_FAILED = 10,
-    NAV_ODOM_STALE = 11, NAV_ODOM_SPEED_UNAVAILABLE = 12, NAV_WAIT_STILL = 13
+    NAV_ODOM_STALE = 11, NAV_ODOM_SPEED_UNAVAILABLE = 12, NAV_WAIT_STILL = 13,
+    NAV_WAIT_LIDAR = 14
 } NavigationError;
 
 extern volatile NavigationState g_navigation_state; /**< 当前任务状态。 */

@@ -34,7 +34,8 @@ static uint16_t mapping_head, mapping_count;
 
 static void consume_mapping_packet(const Stm32PoseDef *pose)
 {
-    App_BuildMap_OnPoints(mapping_packets[mapping_head].points, POINT_PER_PACK, pose);
+    const MappingPacket *packet = &mapping_packets[mapping_head];
+    App_BuildMap_OnPoints(packet->points, POINT_PER_PACK, pose, packet->time_us);
     mapping_head = (uint16_t)((mapping_head + 1U) % MAPPING_PACKET_CAPACITY);
     mapping_count--;
 }
@@ -165,7 +166,7 @@ void LiDar_Data_Process(uint32_t snapshot, bool mapping)
                         } else {
                             Stm32PoseDef pose;
                             App_BuildMap_OnPoints(local_points[frame_idx], POINT_PER_PACK,
-                                                  stm32_pose_at(frame_time, &pose) ? &pose : NULL);
+                                                  stm32_pose_at(frame_time, &pose) ? &pose : NULL, frame_time);
                         }
                         frame_idx++;
                     }

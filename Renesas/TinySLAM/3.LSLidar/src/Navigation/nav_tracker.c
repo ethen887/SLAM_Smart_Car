@@ -6,6 +6,8 @@
 #include <math.h>
 #include <stddef.h>
 
+#define NAV_TERMINAL_APPROACH_M 0.25f
+
 void NavTracker_DefaultConfig(NavTrackerConfig *cfg)
 {
     if (!cfg) return;
@@ -144,9 +146,27 @@ static float compute_rotate_w(float angle_err, float last_w, float dt,
     return clampf(w_raw, last_w - dw, last_w + dw);
 }
 
-/** @brief 在制动距离外预减速，制动距离内的障碍或边界保留原阻挡状态。 */
+/** @brief 沿已选路线确认前瞻范围内是否有障碍，最后一段只检查落在范围内的部分。 */
+static bool route_obstructed(const NavPath *path, const NavVelocityProfile *profile, unsigned nearest,
+                             float distance, NavTrackSegmentCheck check_segment, void *ctx)
+{
+    const float end_s = profile->s_m[nearest] + distance;
+    for (unsigned i = nearest; i + 1U < (unsigned)path->count && profile->s_m[i] < end_s; ++i) {
+        const NavPathPoint a = path->points[i], b = path->points[i + 1U];
+        const float length = profile->s_m[i + 1U] - profile->s_m[i];
+        const float remaining = end_s - profile->s_m[i];
+        const float t = length > remaining ? remaining / length : 1.0f;
+        if (check_segment(a.x, a.y, a.x + t * (b.x - a.x), a.y + t * (b.y - a.y), ctx) != NAV_TRACK_CLEAR) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** @brief 停车包络内直接制动，包络外按实际路线与当前转向预减速。 */
 static NavTrackStatus regulate_arc_clearance(Pose pose, float previous_v, float measured_v,
-                                             float dist_limit, float passage_floor,
+                                             const NavPath *path, const NavVelocityProfile *profile,
+                                             unsigned nearest, float dist_limit, float passage_floor,
                                              const NavTrackerConfig *cfg,
                                              NavTrackSegmentCheck check_segment, void *ctx,
                                              float *v, float *w)
@@ -187,7 +207,10 @@ static NavTrackStatus regulate_arc_clearance(Pose pose, float previous_v, float 
             if (free_dist <= stop_dist) {
                 return clr == NAV_TRACK_HIT_BOUNDARY ? NAV_TRACK_OUTSIDE : NAV_TRACK_BLOCKED;
             }
-            const float available_dist = fmaxf(0.0f, free_dist - reaction_dist - preview_dist);
+            /* 长距离预减速由前方路线确认。等曲率外推仍保留短反应余量。 */
+            const bool forward_blocked = route_obstructed(path, profile, nearest, d_total, check_segment, ctx);
+            const float extra_dist = forward_blocked ? preview_dist : fminf(preview_dist, cfg->reaction_time_s * speed);
+            const float available_dist = fmaxf(0.0f, free_dist - reaction_dist - extra_dist);
             /* 只有预减速区允许保留通行速度，其停车包络已经通过上方检查。 */
             const float desired_v = fmaxf(sqrtf(braking_factor * available_dist),
                                           fminf(*v, passage_floor));
@@ -238,6 +261,9 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     const unsigned n = (unsigned)path->count;
     const NavPathPoint *goal = &path->points[n - 1U];
     const float remaining_s = profile->s_m[n - 1U] - profile->s_m[nearest];
+    const float goal_distance = hypotf(goal->x - pose.x, goal->y - pose.y);
+    const bool near_goal = remaining_s <= NAV_TERMINAL_APPROACH_M &&
+                           goal_distance <= NAV_TERMINAL_APPROACH_M;
 
     // 1. 路线末段只按目标位置判定到达。
     if (NavTracker_AtGoal(path, profile, pose, nearest, local_cfg.goal_tolerance_m)) {
@@ -254,6 +280,11 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     }
     float v_prof = fminf(profile->v_limit[nearest], profile->v_limit[preview_idx]);
     v_prof = fmaxf(v_prof, local_cfg.min_approach_vel_mps);
+    if (near_goal) {
+        const float stop_distance = fmaxf(0.0f, goal_distance - local_cfg.goal_tolerance_m);
+        const float approach_cap = sqrtf(2.0f * local_cfg.max_decel_mps2 * stop_distance);
+        v_prof = fminf(v_prof, fmaxf(local_cfg.min_approach_vel_mps, approach_cap));
+    }
     out->profile_v = v_prof;
 
     // 3. 速度自适应前瞻点搜索（RPP）
@@ -271,9 +302,15 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
     const float yr = -s * dx + c * dy;
     const float alpha = atan2f(yr, xr);
     const float d2 = xr * xr + yr * yr;
+    const float goal_forward = c * (goal->x - pose.x) + s * (goal->y - pose.y);
+    const bool forward_approach = near_goal && xr > 0.0f && goal_forward > 0.0f &&
+                                  (!check_segment || check_segment(pose.x, pose.y, goal->x, goal->y,
+                                                                   check_ctx) == NAV_TRACK_CLEAR);
 
     // 4. 大偏差原地对准滞回控制；常规弯道不断行、连续差速过弯
-    if (!tracker->rotating_to_path) {
+    if (forward_approach) {
+        tracker->rotating_to_path = false;
+    } else if (!tracker->rotating_to_path) {
         if (fabsf(alpha) > local_cfg.rotate_enter_rad ||
             (tracker->last_v < 0.08f && fabsf(alpha) > 0.70f)) {
             tracker->rotating_to_path = true;
@@ -299,8 +336,8 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
             target_cap = fminf(target_cap, local_cfg.max_wheel_linear_mps / (1.0f + half_track * ak));
         }
         float v_cmd = fminf(v_prof, target_cap);
-        const float preferred_floor = remaining_s > 0.25f ? local_cfg.min_passage_vel_mps
-                                                        : local_cfg.min_approach_vel_mps;
+        const float preferred_floor = remaining_s > NAV_TERMINAL_APPROACH_M
+                                          ? local_cfg.min_passage_vel_mps : local_cfg.min_approach_vel_mps;
         passage_floor = fminf(preferred_floor, v_cmd);
         if (fabsf(alpha) > 0.35f) {
             v_cmd = fmaxf(passage_floor, v_cmd * fmaxf(0.50f, cosf(alpha)));
@@ -335,9 +372,10 @@ void NavTracker_Step(NavTracker *tracker, const NavPath *path,
 
     // 5. 随制动距离自适应延伸的圆弧碰撞检查
     const NavTrackStatus clr = regulate_arc_clearance(
-        pose, tracker->last_v, measured_v, remaining_s + 0.02f, passage_floor, &local_cfg,
+        pose, tracker->last_v, measured_v, path, profile, nearest, remaining_s + 0.02f, passage_floor, &local_cfg,
         check_segment, check_ctx, &v_out, &w_out);
-    if (clr == NAV_TRACK_BLOCKED && tracker->last_v <= 0.02f && fabsf(measured_v) <= 0.04f &&
+    if (clr == NAV_TRACK_BLOCKED && !forward_approach &&
+        tracker->last_v <= 0.02f && fabsf(measured_v) <= 0.04f &&
         fabsf(alpha) > local_cfg.rotate_exit_rad && check_segment &&
         check_segment(pose.x, pose.y, pose.x, pose.y, check_ctx) == NAV_TRACK_CLEAR) {
         /* 停稳后若前进圆弧受阻，先在安全足迹内转向路径，再重新检查前进。 */

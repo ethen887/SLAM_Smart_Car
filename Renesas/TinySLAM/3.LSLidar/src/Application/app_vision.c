@@ -27,9 +27,9 @@
 #define VISION_START_DELAY_US 300000ULL
 /** @brief 底盘线速度 / 角速度上限（STM32 侧 app_navigation_motion.c 收帧限幅为 1.05 / 4.50）。 */
 #define VISION_V_MAX 0.18f
-#define VISION_W_MAX 2.475f
+#define VISION_W_MAX 1.65f
 /** @brief 丢失目标时的原地搜索角速度。 */
-#define VISION_SEARCH_W 1.26f
+#define VISION_SEARCH_W 0.84f
 
 /** @brief 雷达测距的最远距离（米）。 */
 #define VISION_CLEARANCE_SCAN 0.525f

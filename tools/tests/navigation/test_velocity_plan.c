@@ -268,9 +268,43 @@ static void test_tracker_50hz_and_obstacle_stop(void)
 
 static NavTrackClearance check_side_wall(float x0, float y0, float x1, float y1, void *ctx)
 {
-    (void)x0; (void)x1; (void)ctx;
-    if (y0 <= -0.22f || y1 <= -0.22f) return NAV_TRACK_HIT_OBSTACLE;
+    (void)x0;
+    (void)x1;
+    const float wall_y = ctx ? *(const float *)ctx : -0.22f;
+    if (y0 <= wall_y || y1 <= wall_y) return NAV_TRACK_HIT_OBSTACLE;
     return NAV_TRACK_CLEAR;
+}
+
+static void test_side_wall_during_curve_exit(void)
+{
+    const NavPath path = make_straight_path(4.0f, 100);
+    NavVelocityProfile profile;
+    assert(NavVelocityProfile_Build(&path, NULL, NULL, &profile));
+    const Pose pose = {0.90f, 0.08f, 0.0f};
+    const NavTracker initial = {.last_v = 0.65f, .last_w = -0.40f};
+    NavTracker tracker = initial;
+    unsigned target = 22U;
+    NavTrackOutput open, beside_wall, stopping;
+
+    NavTracker_Step(&tracker, &path, &profile, pose, initial.last_v, 0.02f, &target,
+                    NULL, NULL, NULL, &open);
+    assert(open.status == NAV_TRACK_DRIVE && open.w < 0.0f);
+
+    /* 出弯修正圆弧继续等曲率外推会遇到侧墙，实际直行路线与停车包络都畅通。 */
+    tracker = initial;
+    target = 22U;
+    float wall_y = -0.29f;
+    NavTracker_Step(&tracker, &path, &profile, pose, initial.last_v, 0.02f, &target,
+                    check_side_wall, &wall_y, NULL, &beside_wall);
+    assert(beside_wall.status == NAV_TRACK_DRIVE);
+    assert(fabsf(beside_wall.v - open.v) < 1e-5f && fabsf(beside_wall.w - open.w) < 1e-5f);
+
+    tracker = initial;
+    target = 22U;
+    wall_y = -0.10f;
+    NavTracker_Step(&tracker, &path, &profile, pose, initial.last_v, 0.02f, &target,
+                    check_side_wall, &wall_y, NULL, &stopping);
+    assert(stopping.status == NAV_TRACK_BLOCKED && stopping.v == 0.0f && stopping.w == 0.0f);
 }
 
 static void test_high_speed_cross_track_correction(void)
@@ -332,14 +366,42 @@ static void test_tracker_rotate_exit_near_wall(void)
     assert(hypotf(robot.x - 2.0f, robot.y) <= tcfg.goal_tolerance_m + 0.005f);
 }
 
+static void test_tracker_forward_goal_approach(void)
+{
+    NavPath path = make_straight_path(1.0f, 25);
+    NavVelocityProfile profile;
+    assert(NavVelocityProfile_Build(&path, NULL, NULL, &profile));
+    NavTracker tracker = {0};
+    Pose pose = {0.96f, 0.085f, 0.0f};
+    unsigned target = 21U;
+
+    for (unsigned i = 0; i < 100U; ++i) {
+        NavTrackOutput out;
+        NavTracker_Step(&tracker, &path, &profile, pose, tracker.last_v, 0.02f, &target,
+                        check_test_obstacle, NULL, NULL, &out);
+        if (out.status == NAV_TRACK_GOAL_REACHED) {
+            assert(i > 0U && out.v == 0.0f && out.w == 0.0f);
+            assert(hypotf(1.0f - pose.x, pose.y) <= 0.08f);
+            return;
+        }
+        assert(out.status == NAV_TRACK_DRIVE && out.v > 0.0f && !tracker.rotating_to_path);
+        pose.theta += out.w * 0.02f;
+        pose.x += out.v * cosf(pose.theta) * 0.02f;
+        pose.y += out.v * sinf(pose.theta) * 0.02f;
+    }
+    assert(false);
+}
+
 int main(void)
 {
     test_path_smoother_respects_costmap();
     test_velocity_profile_constraints();
     test_clearance_cap_on_curved_passage();
     test_tracker_50hz_and_obstacle_stop();
+    test_side_wall_during_curve_exit();
     test_high_speed_cross_track_correction();
     test_tracker_rotate_exit_near_wall();
+    test_tracker_forward_goal_approach();
     puts("Velocity planning, smoothing and 50Hz RPP tracking tests passed");
     return 0;
 }

@@ -475,7 +475,8 @@ bool App_BuildMap_GetRobotPose(Pose *pose)
     return true;
 }
 
-void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *sample)
+void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *sample,
+                           uint64_t observed_at_us)
 {
     if (!map_ready || points == NULL) return;
     if (sample == NULL) { g_build_map_skipped_no_pose++; return; }
@@ -510,7 +511,7 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             last_map_pose = pose;
             have_map_pose = true;
             if (ray_observer) {
-                ray_observer(pose, rays, valid, ray_observer_ctx);
+                ray_observer(pose, rays, valid, observed_at_us, ray_observer_ctx);
             }
             if (g_build_map_send_raw_rays) {
                 App_BuildMap_Send(&pose, rays, (uint8_t)valid);
@@ -554,7 +555,7 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
         }
     }
     if (ray_observer) {
-        ray_observer(send_pose, rays, valid, ray_observer_ctx);
+        ray_observer(send_pose, rays, valid, observed_at_us, ray_observer_ctx);
     }
     if (g_build_map_send_raw_rays) {
         App_BuildMap_Send(&send_pose, rays, (uint8_t)valid);

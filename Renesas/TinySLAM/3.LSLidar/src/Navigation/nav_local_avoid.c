@@ -34,6 +34,7 @@ void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg)
     cfg->backup_min_dist_m = 0.32f;
     cfg->backup_max_dist_m = 0.55f;
     cfg->backup_max_time_s = 2.80f;
+    cfg->route_replan_settle_s = 0.12f;
     cfg->scan_settle_s = 0.45f;
     cfg->stall_timeout_s = 0.65f;
     cfg->progress_reset_m = 0.60f;
@@ -101,6 +102,7 @@ static void enter_backup(NavLocalAvoid *avoid, Pose pose)
     avoid->backup_timer_s = 0.0f;
     avoid->backup_settle_timer_s = 0.0f;
     avoid->recovery_checked = true;
+    avoid->route_replan = false;
     avoid->scan_timer_s = 0.0f;
     avoid->stall_ref_x = pose.x;
     avoid->stall_ref_y = pose.y;
@@ -135,9 +137,9 @@ static unsigned advance_nearest(const NavPath *path, const NavVelocityProfile *p
 }
 
 /** @brief 按栅格尺度检查前方路径走廊，包括落在前瞻范围内的部分线段。 */
-static bool corridor_blocked(const NavPath *path, const NavVelocityProfile *profile,
-                             unsigned nearest, float corridor_len,
-                             NavAvoidCostFn fused_fn, void *fused_ctx)
+static float corridor_first_blocked(const NavPath *path, const NavVelocityProfile *profile,
+                                    unsigned nearest, float corridor_len,
+                                    NavAvoidCostFn fused_fn, void *fused_ctx)
 {
     const unsigned n = (unsigned)path->count;
     const float s0 = profile->s_m[nearest];
@@ -148,7 +150,7 @@ static bool corridor_blocked(const NavPath *path, const NavVelocityProfile *prof
         const float px = path->points[i].x;
         const float py = path->points[i].y;
         if (query_cost(fused_fn, fused_ctx, px, py) >= NAV_COST_INSCRIBED) {
-            return true;
+            return profile->s_m[i];
         }
         if (i + 1U < n) {
             const float length = profile->s_m[i + 1U] - profile->s_m[i];
@@ -158,11 +160,13 @@ static bool corridor_blocked(const NavPath *path, const NavVelocityProfile *prof
                 const float t = (limit / length) * ((float)j / (float)samples);
                 const float x = px + (path->points[i + 1U].x - px) * t;
                 const float y = py + (path->points[i + 1U].y - py) * t;
-                if (query_cost(fused_fn, fused_ctx, x, y) >= NAV_COST_INSCRIBED) return true;
+                if (query_cost(fused_fn, fused_ctx, x, y) >= NAV_COST_INSCRIBED) {
+                    return profile->s_m[i] + t * length;
+                }
             }
         }
     }
-    return false;
+    return INFINITY;
 }
 
 /** @brief 在全局路径前方寻找尽量靠近 rejoin_m 且本身无碰撞的回归点。 */
@@ -518,6 +522,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     out->mode = NAV_AVOID_WAIT;
     out->v = 0.0f;
     out->w = 0.0f;
+    out->first_blocked_s = INFINITY;
 
     if (!avoid || !path || !profile || !io_target || path->count <= 0 ||
         profile->count != path->count || !isfinite(pose.x) || !isfinite(pose.y) ||
@@ -596,10 +601,11 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
 
     if (avoid->mode == NAV_AVOID_SCAN) {
         avoid->scan_timer_s = fabsf(measured_v) <= 0.04f ? avoid->scan_timer_s + dt : 0.0f;
+        const float settle_s = avoid->route_replan ? local_cfg.route_replan_settle_s : local_cfg.scan_settle_s;
         out->mode = NAV_AVOID_SCAN;
         out->v = 0.0f;
         out->w = 0.0f;
-        if (avoid->scan_timer_s >= local_cfg.scan_settle_s && avoid->replan_cooldown_timer_s <= 0.0f) {
+        if (avoid->scan_timer_s >= settle_s && avoid->replan_cooldown_timer_s <= 0.0f) {
             if (avoid->replan_attempts >= local_cfg.max_replan_attempts) {
                 out->action = NAV_AVOID_ACTION_BLOCKED;
                 return;
@@ -608,6 +614,39 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             return;
         }
         out->action = NAV_AVOID_ACTION_BRAKE;
+        return;
+    }
+
+    /* 路线实质受阻时优先重新搜索同一终点，停稳前继续制动。 */
+    const float speed = fmaxf(0.0f, fmaxf(last_v, measured_v));
+    const float decel = fminf(local_cfg.max_decel_mps2, NAV_BRAKE_DECEL_MPS2);
+    const float stop_dist = speed * speed / (2.0f * decel) + NAV_BRAKE_REACTION_S * speed + NAV_BRAKE_MARGIN_M;
+    const float stop_lookahead = fminf(NAV_BRAKE_LOOKAHEAD_M, fmaxf(0.30f, stop_dist));
+    const float bypass_preview_m = 0.55f;
+    const float lookahead = avoid->mode == NAV_AVOID_PASS_THROUGH
+                                ? stop_lookahead + bypass_preview_m
+                                : fmaxf(local_cfg.corridor_lookahead_m, stop_lookahead);
+    const float blocked_s = corridor_first_blocked(path, profile, nearest, lookahead, fused_cost_fn, fused_ctx);
+    const bool route_blocked = isfinite(blocked_s);
+    /* 检测步长、最近点投影和下个控制周期的运动距离均计入停车预留。 */
+    const float blocked_dist = blocked_s - profile->s_m[nearest];
+    const float handoff_margin = 0.06f + 0.04f * speed;
+    if (route_blocked && avoid->mode == NAV_AVOID_PASS_THROUGH && !inside_obstacle && !tracker_blocked &&
+        measured_v >= 0.12f && blocked_dist > stop_lookahead + handoff_margin) {
+        out->action = NAV_AVOID_ACTION_BYPASS;
+        out->mode = NAV_AVOID_PASS_THROUGH;
+        out->first_blocked_s = blocked_s;
+        return;
+    }
+    if (route_blocked && !inside_obstacle &&
+        (avoid->mode == NAV_AVOID_WAIT ||
+         (avoid->mode == NAV_AVOID_PASS_THROUGH && (tracker_blocked || blocked_dist <= stop_lookahead + handoff_margin)))) {
+        avoid->mode = NAV_AVOID_SCAN;
+        avoid->route_replan = true;
+        avoid->scan_timer_s = 0.0f;
+        avoid->replan_cooldown_timer_s = 0.0f;
+        out->action = NAV_AVOID_ACTION_BRAKE;
+        out->mode = NAV_AVOID_SCAN;
         return;
     }
 
@@ -623,25 +662,10 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         return;
     }
 
-    /* 低速时仅让近处障碍触发绕行，高速时按制动距离提前接管。 */
-    const float speed = fmaxf(0.0f, last_v);
-    const float stop_dist = speed * speed / (2.0f * local_cfg.max_decel_mps2) + 0.15f * speed;
-    const float lookahead = avoid->mode == NAV_AVOID_PASS_THROUGH
-                                ? fminf(local_cfg.corridor_lookahead_m, fmaxf(0.30f, stop_dist))
-                                : local_cfg.corridor_lookahead_m;
-    const bool route_blocked = corridor_blocked(path, profile, nearest, lookahead, fused_cost_fn, fused_ctx);
-
     if (avoid->mode == NAV_AVOID_PASS_THROUGH) {
-        /* 跟踪器先预减速，降到可绕行速度后才交接控制。 */
-        if (!route_blocked || fmaxf(last_v, measured_v) > local_cfg.avoid_max_linear_mps) {
-            out->action = NAV_AVOID_ACTION_PASS_THROUGH;
-            out->mode = NAV_AVOID_PASS_THROUGH;
-            return;
-        }
-        avoid->mode = NAV_AVOID_DETOUR;
-        avoid->clear_timer_s = 0.0f;
-        avoid->wait_timer_s = 0.0f;
-        avoid->stuck_timer_s = 0.0f;
+        out->action = NAV_AVOID_ACTION_PASS_THROUGH;
+        out->mode = NAV_AVOID_PASS_THROUGH;
+        return;
     }
 
     float rx = pose.x, ry = pose.y;
@@ -780,6 +804,9 @@ void NavLocalAvoid_NotifyReplan(NavLocalAvoid *avoid, bool succeeded, const NavL
     if (succeeded) {
         avoid->mode = NAV_AVOID_PASS_THROUGH;
         avoid->recovery_checked = false;
+        avoid->route_replan = false;
+    } else if (avoid->route_replan) {
+        avoid->mode = NAV_AVOID_SCAN;
     } else if (avoid->trail_count >= 2U && avoid->has_last_pose) {
         enter_backup(avoid, avoid->last_pose);
     } else {
