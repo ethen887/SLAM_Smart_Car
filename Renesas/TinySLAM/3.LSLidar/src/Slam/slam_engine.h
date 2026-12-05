@@ -13,10 +13,11 @@
 #include "slam_pose_graph.h"
 #include "slam_scan_accum.h"
 
-/** @brief SLAM 工作模式（直接对应小车的建图态与导航定位态）。 */
+/** @brief SLAM 工作模式（直接对应小车的建图态、纯定位态与导航实时更新态）。 */
 typedef enum {
     SLAM_MODE_MAPPING = 0,      /**< 建图模式：前端匹配 + 写地图 + 关键帧 + 回环重绘。 */
-    SLAM_MODE_LOCALIZATION = 1  /**< 纯定位模式：冻结地图不改写，仅用激光匹配持续更新 map_T_odom。 */
+    SLAM_MODE_LOCALIZATION = 1, /**< 纯定位模式：冻结地图不改写，仅用激光匹配持续更新 map_T_odom。 */
+    SLAM_MODE_NAV_UPDATE = 2    /**< 导航更新模式：冻结定位似然场稳住坐标系，同时实时射线擦旧写新更新主地图。 */
 } SlamMode;
 
 /** @brief 关键帧数据结构（保存在 SDRAM/外部关键帧池中，用于回环匹配与地图重绘）。 */
@@ -82,6 +83,8 @@ typedef struct {
     uint32_t loop_candidates;    /**< 触发回环候选检测次数。 */
     uint32_t loop_closures;      /**< 成功闭合的回环次数。 */
     uint32_t map_regenerations;  /**< 触发 Back Map 全图重绘次数。 */
+    uint32_t nav_obstacles_added;   /**< 导航实时更新新确认占据栅格累计计数。 */
+    uint32_t nav_obstacles_cleared; /**< 导航实时更新彻底清除的旧障碍栅格累计计数。 */
     SlamMatchResult last_match;  /**< 最近一次前端匹配详情。 */
     SlamMatchResult last_loop;   /**< 最近一次回环匹配详情。 */
 } SlamStats;
@@ -113,6 +116,8 @@ typedef struct {
     Pose loop_verify_transform;    /**< 上次候选把前台位姿变换到回环匹配位姿的修正。 */
     volatile bool backend_busy;    /**< 后台任务正在执行标志（触发前台记录增量帧）。 */
     volatile bool backend_ready_to_commit; /**< Back Map 重绘完成、等待前台提交交换标志。 */
+    bool front_grid_stale;         /**< 导航实时更新改动了 front_map，切回建图时需重建定位似然场。 */
+    uint16_t nav_lost_frames;      /**< 连续匹配回退计数，超限时自动扩窗重定位防止永久丢定位。 */
     uint16_t pending_count;        /**< 后台运行期间暂存的增量扫描数量。 */
     SlamStats stats;               /**< 运行统计。 */
 } SlamEngine;

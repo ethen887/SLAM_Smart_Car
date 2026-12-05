@@ -18,16 +18,12 @@
 #define START_TOLERANCE_M 0.08f /**< 起步前偏离预览起点超过此距离时先重规划。 */
 #define RECOVERY_REPLAN_US 1500000U /**< 原地安全等待期间的全局重规划间隔。 */
 #define CLEARANCE_RETRY_US 300000U /**< 清障证据变化时，整图重试的最小间隔。 */
-#define BYPASS_CONFIRM_US 60000U /**< 行驶中换线前确认路障持续存在的最短时间。 */
 #define TRACK_PERIOD_US 18000U /**< 50 Hz 高频跟踪周期（留 2 ms 裕量防止与 20 ms 主循环节拍抖动丢帧），单位为微秒。 */
 #define ODOM_STALE_US 150000U /**< 自动控制允许的最长里程计样本停更时间。 */
 #define TX_STALE_US 100000U /**< 底盘发送长时间未完成时进入制动恢复。 */
-#define LIDAR_SLOWDOWN_START_MS 90U /**< 雷达短时停更后开始平滑收紧巡航上限。 */
-#define LIDAR_STALE_MS 250U /**< 雷达停更达到此时间时必须降至保守巡航上限。 */
+#define LIDAR_SLOWDOWN_START_MS 120U /**< 雷达短时停更后开始平滑收紧巡航上限（留足 N10 DMA 分块周期裕量）。 */
+#define LIDAR_STALE_MS 280U /**< 雷达停更达到此时间时必须降至保守巡航上限（160 ms 平滑降速斜坡）。 */
 #define CLEARANCE_STEP_M 0.02f /**< 视觉防撞测距的采样步长，单位为米。 */
-#define BYPASS_MAX_SPEED_MPS 0.65f /**< 行驶中换线区的速度上限。 */
-#define BYPASS_SEARCH_SPEED_MPS 0.35f /**< 搜索候选路线时的减速目标。 */
-#define BYPASS_BUDGET_US 6000U /**< 单次行驶中绕行候选占用的控制周期时间预算。 */
 
 volatile NavigationState g_navigation_state;
 volatile NavigationError g_navigation_error;
@@ -42,9 +38,8 @@ static uint8_t last_command, sequence, plan_sequence;
 static uint64_t plan_requested, brake_since, last_drive, last_status, last_preview;
 static uint64_t recovery_brake_at, recovery_still_since, recovery_retry_at, tx_started;
 static uint64_t route_replan_brake_at;
-static uint64_t last_obstacle_plan_at, bypass_observed_at;
-static uint32_t replan_clearance_revision, bypass_lidar_ms;
-static float bypass_blocked_s;
+static uint64_t last_obstacle_plan_at;
+static uint32_t replan_clearance_revision;
 static bool recovering_obstacle;
 static bool brake_sent, replay_path, preview_sent;
 static uint8_t drive_frame[18]; /**< 串口发送完成前由底盘 UART 独占。 */
@@ -57,8 +52,6 @@ static NavTrackerConfig tracker_cfg;
 static NavLocalAvoid local_avoid;
 static NavLocalAvoidConfig local_avoid_cfg;
 static NavPath replan_path;
-static NavVelocityProfile bypass_profile;
-static unsigned bypass_candidate, bypass_end;
 
 /** @brief 计算底盘协议使用的 CRC-16/MODBUS。 */
 static uint16_t crc16(const uint8_t *p, unsigned n)
@@ -152,15 +145,20 @@ static bool lidar_is_fresh(uint64_t now)
            (uint32_t)(now / 1000ULL) - g_nav_local_map.last_lidar_update_ms < LIDAR_STALE_MS;
 }
 
+static uint32_t combined_map_revision(void)
+{
+    return g_nav_local_map.clearance_revision + g_build_map_obstacle_revision;
+}
+
 static void note_obstacle_search(uint64_t now)
 {
-    replan_clearance_revision = g_nav_local_map.clearance_revision;
+    replan_clearance_revision = combined_map_revision();
     last_obstacle_plan_at = now;
 }
 
 static bool new_clearance_evidence(void)
 {
-    return g_nav_local_map.clearance_revision != replan_clearance_revision;
+    return combined_map_revision() != replan_clearance_revision;
 }
 
 /** @brief 结束任务并锁存制动状态，后续轮询持续发送制动指令。 */
@@ -275,7 +273,6 @@ static void plan_if_stopped(uint64_t now)
         NavLocalMap_RebuildDynamic(&g_nav_local_map, (uint32_t)(started / 1000ULL));
     }
     NavPlanResult result = App_NavigationPlan_CreateWithLocal(goal_x, goal_y, true, &g_nav_path);
-    bypass_end = 0U;
     g_navigation_plan_us = (uint32_t)(gpt_get_timestamp_us() - started);
     if (result != NAV_PLAN_OK) {
         halt(NAV_ERROR, plan_error(result));
@@ -340,7 +337,7 @@ static NavTrackClearance check_nav_segment(float x0, float y0, float x1, float y
     return NAV_TRACK_CLEAR;
 }
 
-static NavTrackClearance check_bypass_segment(float x0, float y0, float x1, float y1, void *ctx)
+static NavTrackClearance check_known_segment(float x0, float y0, float x1, float y1, void *ctx)
 {
     (void)ctx;
     return App_NavigationPlan_CheckKnownSegment(x0, y0, x1, y1) == NAV_FOOTPRINT_CLEAR
@@ -371,146 +368,11 @@ static NavPlanResult replan_active_route(void)
     g_navigation_replans++;
     if (result == NAV_PLAN_OK) {
         g_nav_path = replan_path;
-        bypass_end = 0U;
         target = 0U;
         replay_path = true;
         NavTracker_Reset(&tracker);
     }
     return result;
-}
-
-/** @brief 从车头方向和回接方向构造一条两端曲率为零的候选绕行线。 */
-static bool build_bypass(Pose pose, unsigned join, float offset, uint64_t started)
-{
-    const NavPathPoint end = g_nav_path.points[join];
-    const NavPathPoint after = g_nav_path.points[join + 1U];
-    const float dx = end.x - pose.x, dy = end.y - pose.y;
-    const float length = hypotf(dx, dy);
-    const float tx = after.x - end.x, ty = after.y - end.y;
-    const float tangent_length = hypotf(tx, ty);
-    if (length < 0.45f || length > 3.0f || tangent_length < 1e-4f) return false;
-
-    const float start_x = cosf(pose.theta), start_y = sinf(pose.theta);
-    const float end_x = tx / tangent_length, end_y = ty / tangent_length;
-    if (dx * start_x + dy * start_y < 0.70f * length ||
-        dx * end_x + dy * end_y < 0.70f * length) return false;
-
-    /* 每周期只生成一条有界候选曲线，避免全图搜索阻塞行驶控制。 */
-    const unsigned steps = (unsigned)ceilf((length + 2.0f * fabsf(offset)) / 0.05f);
-    replan_path.count = (int)steps + 1;
-    replan_path.points[0] = (NavPathPoint){pose.x, pose.y, pose.theta};
-    for (unsigned i = 1U; i <= steps; ++i) {
-        if (gpt_get_timestamp_us() - started >= BYPASS_BUDGET_US) return false;
-        const float t = (float)i / (float)steps;
-        const float u = 1.0f - t;
-        const float t3 = t * t * t, u3 = u * u * u;
-        const float blend = t3 * (1.0f + 3.0f * u + 6.0f * u * u);
-        const float start_tangent = length * t * u3 * (1.0f + 3.0f * t);
-        const float end_tangent = -length * u * t3 * (1.0f + 3.0f * u);
-        const float lateral = 64.0f * t3 * u3 * offset;
-        const float x = pose.x + dx * blend + start_tangent * start_x + end_tangent * end_x - lateral * dy / length;
-        const float y = pose.y + dy * blend + start_tangent * start_y + end_tangent * end_y + lateral * dx / length;
-        const NavPathPoint prev = replan_path.points[i - 1U];
-        if (App_NavigationPlan_CheckKnownSegment(prev.x, prev.y, x, y) != NAV_FOOTPRINT_CLEAR) return false;
-        replan_path.points[i] = (NavPathPoint){x, y, atan2f(y - prev.y, x - prev.x)};
-    }
-    replan_path.points[steps] = end;
-    return true;
-}
-
-static bool confirmed_path_block(float blocked_s)
-{
-    unsigned i = target;
-    const unsigned last = (unsigned)g_nav_path.count - 1U;
-    while (i < last && g_nav_profile.s_m[i + 1U] < blocked_s) ++i;
-    const NavPathPoint a = g_nav_path.points[i];
-    if (i == last) return NavLocalMap_HasConfirmedObstacle(&g_nav_local_map, a.x, a.y);
-    const NavPathPoint b = g_nav_path.points[i + 1U];
-    const float length = g_nav_profile.s_m[i + 1U] - g_nav_profile.s_m[i];
-    const float t = length > 0.0f ? (blocked_s - g_nav_profile.s_m[i]) / length : 0.0f;
-    return NavLocalMap_HasConfirmedObstacle(&g_nav_local_map, a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
-}
-
-/** @brief 安装已验证的绕行前缀，并保留原终点及回接处之后的速度限制。 */
-static void install_bypass(unsigned join)
-{
-    const int prefix = replan_path.count;
-    const unsigned suffix = join + 1U;
-    const size_t tail = (unsigned)g_nav_path.count - suffix;
-    const float shift = bypass_profile.total_length_m - g_nav_profile.s_m[join];
-    memmove(g_nav_path.points + prefix, g_nav_path.points + suffix, tail * sizeof(NavPathPoint));
-    memmove(g_nav_profile.s_m + prefix, g_nav_profile.s_m + suffix, tail * sizeof(float));
-    memmove(g_nav_profile.kappa + prefix, g_nav_profile.kappa + suffix, tail * sizeof(float));
-    memmove(g_nav_profile.v_limit + prefix, g_nav_profile.v_limit + suffix, tail * sizeof(float));
-    memcpy(g_nav_path.points, replan_path.points, (size_t)prefix * sizeof(NavPathPoint));
-    memcpy(g_nav_profile.s_m, bypass_profile.s_m, (size_t)prefix * sizeof(float));
-    memcpy(g_nav_profile.kappa, bypass_profile.kappa, (size_t)prefix * sizeof(float));
-    memcpy(g_nav_profile.v_limit, bypass_profile.v_limit, (size_t)prefix * sizeof(float));
-    g_nav_path.count = g_nav_profile.count = prefix + (int)tail;
-    for (int i = prefix; i < g_nav_path.count; ++i) g_nav_profile.s_m[i] += shift;
-    g_nav_profile.total_length_m = g_nav_profile.s_m[g_nav_path.count - 1];
-    bypass_end = (unsigned)prefix - 1U;
-}
-
-static bool try_moving_bypass(Pose pose, float measured_v, float dt, float blocked_s,
-                              const NavTrackerConfig *cfg)
-{
-    const uint64_t started = gpt_get_timestamp_us();
-    const float speed = fmaxf(tracker.last_v, measured_v);
-    if (speed > BYPASS_MAX_SPEED_MPS) return false;
-
-    static const float offsets[] = {0.26f, -0.26f, 0.34f, -0.34f, 0.42f, -0.42f, 0.55f, -0.55f,
-                                    0.65f, -0.65f, 0.90f, -0.90f};
-    const unsigned candidate = bypass_candidate++ % (sizeof(offsets) / sizeof(offsets[0]));
-    unsigned join = target;
-    const unsigned last = (unsigned)g_nav_path.count - 1U;
-    const float rejoin_s = blocked_s + 0.55f + 0.50f * fmaxf(0.0f, fabsf(offsets[candidate]) - 0.42f);
-    while (join < last && g_nav_profile.s_m[join] < rejoin_s) ++join;
-    if (join >= last || !build_bypass(pose, join, offsets[candidate], started)) return false;
-    if ((unsigned)replan_path.count + last - join > NAV_PATH_MAX_POINTS) return false;
-
-    /* 回接后的引导段也需畅通，防止绕过一个栅格后立即回到同一障碍。 */
-    for (unsigned i = join; i < last && g_nav_profile.s_m[i] - g_nav_profile.s_m[join] < 0.30f; ++i) {
-        if (gpt_get_timestamp_us() - started >= BYPASS_BUDGET_US) return false;
-        const NavPathPoint a = g_nav_path.points[i], b = g_nav_path.points[i + 1U];
-        if (App_NavigationPlan_CheckKnownSegment(a.x, a.y, b.x, b.y) != NAV_FOOTPRINT_CLEAR) return false;
-    }
-
-    NavVelocityProfileConfig vel = g_nav_vel_config;
-    vel.max_linear_vel_mps = fminf(cfg->max_linear_vel_mps, BYPASS_MAX_SPEED_MPS);
-    vel.min_linear_vel_mps = fminf(speed, vel.max_linear_vel_mps);
-    vel.max_decel_mps2 = fminf(cfg->max_decel_mps2, cfg->braking_decel_mps2);
-    vel.end_vel_mps = g_nav_profile.v_limit[join];
-    if (!NavVelocityProfile_Build(&replan_path, NULL, &vel, &bypass_profile) ||
-        speed > bypass_profile.v_limit[0] + 0.01f) return false;
-
-    NavTracker next = tracker;
-    unsigned next_target = 0U;
-    NavTrackOutput out;
-    NavTrackerConfig handoff_cfg = *cfg;
-    /* 路线切换的首帧按正常角加速度限幅，连当前转向正反号翻转也包含在内。 */
-    handoff_cfg.max_angular_accel_rps2 /= 2.5f;
-    NavTracker_Step(&next, &replan_path, &bypass_profile, pose, measured_v, dt, &next_target,
-                    check_bypass_segment, NULL, &handoff_cfg, &out);
-    if (out.status != NAV_TRACK_DRIVE || next.rotating_to_path || out.v < 0.12f ||
-        fabsf(out.w - tracker.last_w) > cfg->max_angular_accel_rps2 * dt + 0.001f ||
-        tracker.last_v - out.v > cfg->max_decel_mps2 * dt + 0.005f ||
-        out.v - tracker.last_v > cfg->max_accel_mps2 * dt + 0.005f ||
-        gpt_get_timestamp_us() - started >= BYPASS_BUDGET_US) return false;
-    if (!drive(1, out.v, out.w)) return false;
-
-    install_bypass(join);
-    tracker = next;
-    target = next_target;
-    bypass_candidate = 0U;
-    bypass_observed_at = 0U;
-    replay_path = true;
-    g_navigation_replans++;
-    g_navigation_plan_us = (uint32_t)(gpt_get_timestamp_us() - started);
-    g_navigation_cmd_v = out.v;
-    g_navigation_cmd_w = out.w;
-    g_navigation_profile_v = out.profile_v;
-    return true;
 }
 
 static void resume_navigation(Pose pose)
@@ -546,7 +408,7 @@ static bool resume_clear_route(Pose pose)
     unsigned probe_target = target;
     NavTrackOutput out;
     NavTracker_Step(&probe, &g_nav_path, &g_nav_profile, pose, 0.0f, 0.02f, &probe_target,
-                    check_bypass_segment, NULL, &tracker_cfg, &out);
+                    check_known_segment, NULL, &tracker_cfg, &out);
     if (out.status != NAV_TRACK_DRIVE || probe.rotating_to_path || out.v <= 0.0f) return false;
 
     target = probe_target;
@@ -555,6 +417,27 @@ static bool resume_clear_route(Pose pose)
 }
 
 /** @brief 制动观察，确认位姿与速度恢复后按间隔重搜原终点。 */
+/** @brief 在已有原路径上寻找距离当前位姿最近的续行游标（不改写原路径）。 */
+static unsigned find_resume_target(Pose pose, unsigned current_target)
+{
+    const unsigned n = (unsigned)g_nav_path.count;
+    if (n == 0U) return 0U;
+    if (current_target >= n) current_target = n - 1U;
+    unsigned best = current_target;
+    float best_d2 = 1e30f;
+    for (unsigned i = current_target; i < n; ++i) {
+        const float dx = g_nav_path.points[i].x - pose.x;
+        const float dy = g_nav_path.points[i].y - pose.y;
+        const float d2 = dx * dx + dy * dy;
+        if (d2 <= best_d2) {
+            best_d2 = d2;
+            best = i;
+        }
+    }
+    return best;
+}
+
+/** @brief 制动观察，确认位姿与速度恢复后直接沿原路径续行；仅无路径或起步偏移时才做初始规划。 */
 static void recover_if_stopped(uint64_t now)
 {
     if (!drive(2, 0.0f, 0.0f)) {
@@ -594,6 +477,15 @@ static void recover_if_stopped(uint64_t now)
         }
         if (resume_clear_route(pose)) return;
     }
+
+    /* 已有用户确认的路线时绝不中途重规划，直接回到原路径继续跟踪或局部避障。 */
+    if (g_nav_path.count > 0 && g_nav_profile.count == g_nav_path.count) {
+        target = find_resume_target(pose, target);
+        sync_tracker_config();
+        resume_navigation(pose);
+        return;
+    }
+
     const bool retry_early = recovering_obstacle && new_clearance_evidence() &&
                              now - last_obstacle_plan_at >= CLEARANCE_RETRY_US;
     if (now < recovery_retry_at && !retry_early) return;
@@ -610,11 +502,15 @@ static void recover_if_stopped(uint64_t now)
     resume_navigation(pose);
 }
 
-/** @brief 执行避障控制器输出的绕行、让行制动或融合重规划动作。 */
+/** @brief 执行局部动态避障动作（局部绕行、倒车脱困、安全制动等待），绝不在行驶中改写全局路径。 */
 static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, const OdomMotion *motion, uint64_t now)
 {
     g_navigation_avoid_mode = (uint8_t)avoid_out->mode;
     if (avoid_out->action == NAV_AVOID_ACTION_DRIVE) {
+        if (g_navigation_error != NAV_OK) {
+            g_navigation_error = NAV_OK;
+            status();
+        }
         tracker.last_v = (avoid_out->v > 0.0f) ? avoid_out->v : 0.0f;
         tracker.last_w = (avoid_out->v >= 0.0f) ? avoid_out->w : 0.0f;
         tracker.rotating_to_path = false;
@@ -649,29 +545,12 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, cons
             if (motion->sample_us < route_replan_brake_at + settle_us) return;
             if (local_avoid.scan_timer_s >= settle_s && resume_clear_route(pose)) return;
         }
-        if (avoid_out->action == NAV_AVOID_ACTION_BRAKE) return;
-
-        note_obstacle_search(now);
-        const NavPlanResult res = replan_active_route();
-        NavLocalAvoid_NotifyReplan(&local_avoid, res == NAV_PLAN_OK, &local_avoid_cfg);
-        g_navigation_avoid_mode = (uint8_t)local_avoid.mode;
-        if (res == NAV_PLAN_OK) {
-            g_navigation_error = NAV_OK;
-            status();
-        } else {
-            set_recovery_reason(plan_error(res));
-            const bool route_blocked = res == NAV_PLAN_ENDPOINT_BLOCKED || res == NAV_PLAN_NO_PATH ||
-                                       res == NAV_PLAN_ITERATION_LIMIT;
-            if (!route_blocked || local_avoid.replan_attempts >= local_avoid_cfg.max_replan_attempts) {
-                enter_recovery(plan_error(res));
-            }
-        }
         return;
     }
     enter_recovery(NAV_OBSTACLE);
 }
 
-/** @brief 50 Hz 速度自适应 RPP 路径跟踪 + 动态避障绕行与融合重规划。 */
+/** @brief 50 Hz 速度自适应 RPP 路径跟踪，仅在前方受阻走不过时切入局部动态避障。 */
 static void follow(float dt, uint64_t now)
 {
     Pose pose;
@@ -697,14 +576,14 @@ static void follow(float dt, uint64_t now)
                             (float)(LIDAR_STALE_MS - LIDAR_SLOWDOWN_START_MS);
         active_cfg.max_linear_vel_mps -= ratio * fmaxf(0.0f, active_cfg.max_linear_vel_mps - 0.65f);
     }
+
     NavTracker next_tracker = tracker;
     unsigned next_target = target;
     NavTrackOutput out;
-    const NavTrackSegmentCheck check_tracking_segment = target < bypass_end ? check_bypass_segment : check_nav_segment;
     NavTracker_Step(&next_tracker, &g_nav_path, &g_nav_profile, pose, measured_v, dt, &next_target,
-                    check_tracking_segment, NULL, &active_cfg, &out);
+                    check_nav_segment, NULL, &active_cfg, &out);
 
-    /* 每周期推进一次避障状态，跟踪器的防撞结果参与同一次决策。 */
+    /* 正常行驶严格沿初始规划路径直通；仅当被障碍挡住走不过去时启用局部动态避障。 */
     if (g_nav_dynamic_avoid_enabled && out.status != NAV_TRACK_GOAL_REACHED &&
         out.status != NAV_TRACK_OUTSIDE) {
         NavAvoidOutput avoid_out;
@@ -718,33 +597,13 @@ static void follow(float dt, uint64_t now)
                            &local_avoid_cfg, &avoid_out);
         if (!was_scanning && local_avoid.mode == NAV_AVOID_SCAN) note_obstacle_search(now);
         g_navigation_avoid_mode = (uint8_t)local_avoid.mode;
-        if (avoid_out.action == NAV_AVOID_ACTION_BYPASS) {
-            if (bypass_observed_at == 0U || fabsf(avoid_out.first_blocked_s - bypass_blocked_s) > 0.18f) {
-                bypass_observed_at = now;
-                bypass_blocked_s = avoid_out.first_blocked_s;
-                bypass_lidar_ms = g_nav_local_map.last_lidar_update_ms;
-                bypass_candidate = 0U;
-            }
-            if (now - bypass_observed_at >= BYPASS_CONFIRM_US && bypass_lidar_ms != g_nav_local_map.last_lidar_update_ms &&
-                lidar_age_ms <= LIDAR_SLOWDOWN_START_MS && now - motion.sample_us <= 90000U &&
-                confirmed_path_block(avoid_out.first_blocked_s) &&
-                try_moving_bypass(pose, measured_v, dt, avoid_out.first_blocked_s, &active_cfg)) return;
-
-            /* 候选仍未通过时，沿已查过停车净空的圆弧减速，保留转弯曲率。 */
-            const float slow_v = fmaxf(BYPASS_SEARCH_SPEED_MPS, tracker.last_v - active_cfg.max_decel_mps2 * dt);
-            if (out.v > slow_v) {
-                out.w *= slow_v / out.v;
-                out.v = slow_v;
-                next_tracker.last_v = out.v;
-                next_tracker.last_w = out.w;
-            }
-        } else {
-            bypass_candidate = 0U;
-            bypass_observed_at = 0U;
-            if (avoid_out.action != NAV_AVOID_ACTION_PASS_THROUGH) {
-                handle_avoid_output(&avoid_out, pose, &motion, now);
-                return;
-            }
+        if (avoid_out.action != NAV_AVOID_ACTION_PASS_THROUGH) {
+            handle_avoid_output(&avoid_out, pose, &motion, now);
+            return;
+        }
+        if (g_navigation_error != NAV_OK) {
+            g_navigation_error = NAV_OK;
+            status();
         }
     }
 
@@ -782,8 +641,6 @@ void App_Navigation_Init(void)
     target = last_command = sequence = plan_sequence = 0;
     last_drive = last_status = last_preview = 0;
     replay_path = tx_busy = remote_press_seen = false;
-    bypass_candidate = bypass_end = 0U;
-    bypass_observed_at = 0U;
     recovering_obstacle = false;
     NavTracker_Reset(&tracker);
     NavLocalAvoid_Reset(&local_avoid);

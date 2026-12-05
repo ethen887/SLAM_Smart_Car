@@ -38,6 +38,8 @@ typedef struct {
     unsigned max_cycles;          /**< 传播周期上限。为零时沿用 Nav2 的按地图尺寸计算规则。 */
     bool (*cancel)(void *context); /**< 可选取消回调，返回 true 时停止规划。 */
     void *cancel_context;         /**< 传给取消回调的用户上下文。 */
+    bool (*allow_cell)(int x, int y, uint8_t cost, void *context); /**< 可选，进一步约束可通行的已知格。 */
+    void *cell_context;
 } NavFnConfig;
 
 /**

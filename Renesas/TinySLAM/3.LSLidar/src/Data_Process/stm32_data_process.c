@@ -31,7 +31,8 @@ static size_t stm32_tail_len;
 bool stm32_pose_at(uint64_t receive_us, Stm32PoseDef *pose)
 {
     if (pose == NULL || !g_timestamp_ready) return false;
-    return pose_history_at(pose_history, POSE_HISTORY_SIZE, pose_count, receive_us, POSE_MAX_AGE_US, pose);
+    return pose_history_predict_at(pose_history, POSE_HISTORY_SIZE, pose_count,
+                                   receive_us, POSE_MAX_AGE_US, 60000ULL, pose);
 }
 
 PoseLookupResult stm32_pose_bracket(uint64_t receive_us, Stm32PoseDef *pose)

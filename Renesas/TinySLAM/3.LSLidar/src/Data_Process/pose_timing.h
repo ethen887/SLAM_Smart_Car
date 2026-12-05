@@ -100,6 +100,48 @@ static inline bool pose_history_at(const TimedPose *history, uint32_t capacity, 
     return false;
 }
 
+/* Predict a short horizon forward from the latest odometry batch during live navigation
+ * so 100-byte (~40 ms) DMA batching does not introduce 4~5 cm sawtooth lag at 1.0 m/s. */
+static inline bool pose_history_predict_at(const TimedPose *history, uint32_t capacity, uint32_t total,
+                                           uint64_t time_us, uint64_t max_age_us,
+                                           uint64_t max_extrap_us, Stm32PoseDef *out)
+{
+    if (!pose_history_at(history, capacity, total, time_us, max_age_us, out)) return false;
+    if (!max_extrap_us) return true;
+    const uint32_t count = total < capacity ? total : capacity;
+    if (count < 2U) return true;
+
+    const TimedPose *latest = &history[(total - 1U) % capacity];
+    if (time_us <= latest->receive_us) return true;
+    uint64_t lead_us = time_us - latest->receive_us;
+    if (lead_us > max_extrap_us) lead_us = max_extrap_us;
+
+    for (uint32_t i = 1U; i < count; ++i) {
+        const TimedPose *earlier = &history[(total - 1U - i) % capacity];
+        if (latest->receive_us <= earlier->receive_us) continue;
+        const uint64_t dt_us = latest->receive_us - earlier->receive_us;
+        if (dt_us < 15000ULL) continue;
+        if (dt_us > 80000ULL) break;
+        const float dt_s = (float)dt_us * 1e-6f;
+        const float vx = (latest->pose.x - earlier->pose.x) / dt_s;
+        const float vy = (latest->pose.y - earlier->pose.y) / dt_s;
+        const float dyaw = atan2f(sinf(latest->pose.yaw - earlier->pose.yaw),
+                                  cosf(latest->pose.yaw - earlier->pose.yaw));
+        const float omega = dyaw / dt_s;
+        if (!isfinite(vx) || !isfinite(vy) || !isfinite(omega) ||
+            hypotf(vx, vy) > 1.50f || fabsf(omega) > 6.0f) {
+            break;
+        }
+        const float lead_s = (float)lead_us * 1e-6f;
+        out->x = latest->pose.x + vx * lead_s;
+        out->y = latest->pose.y + vy * lead_s;
+        out->yaw = atan2f(sinf(latest->pose.yaw + omega * lead_s),
+                          cosf(latest->pose.yaw + omega * lead_s));
+        break;
+    }
+    return true;
+}
+
 /* Use raw samples from the sender, including samples delivered in the same DMA batch.
  * A repeated timestamp cannot be used as evidence that feedback is still updating. */
 static inline OdomMotionStatus pose_history_motion(const TimedPose *history, uint32_t capacity,

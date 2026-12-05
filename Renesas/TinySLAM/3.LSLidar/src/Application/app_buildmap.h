@@ -29,6 +29,7 @@ extern uint32_t g_build_map_skipped_no_pose;
 extern uint32_t g_build_map_stream_dropped;
 extern bool g_build_map_send_raw_rays;     /**< 是否额外发送逐包 16 点原始射线流（默认 false，避免占用快照发送缓冲）。 */
 extern uint32_t g_build_map_snapshots_sent;/**< 累计成功写入 USB 发送缓冲的地图快照数量。 */
+extern volatile uint32_t g_build_map_obstacle_revision; /**< 导航期主地图占据/空闲状态发生翻转时递增。 */
 extern uint32_t g_slam_scans;              /**< 累计完成的 360° 去畸变扫描帧数。 */
 extern uint32_t g_slam_keyframes;          /**< 当前 SLAM 关键帧数量。 */
 extern uint32_t g_slam_loop_closures;      /**< 累计成功闭环并重绘地图的次数。 */
@@ -55,6 +56,17 @@ void App_BuildMap_SetSlamEnabled(bool enabled);
  * @param[in] localization_only true 冻结地图纯定位；false 正常 SLAM 建图。
  */
 void App_BuildMap_SetLocalizationMode(bool localization_only);
+
+/**
+ * @brief 切换导航实时更新模式（定位基准似然场冻结不漂，同时实时擦除搬走的旧障碍并写入新障碍）。
+ * @param[in] enabled true 开启导航实时地图更新；false 恢复正常 SLAM 建图。
+ */
+void App_BuildMap_SetNavLiveUpdateMode(bool enabled);
+
+/**
+ * @brief 丢弃当前未拼满一圈的雷达缓存（DMA 积压丢包时调用，避免把两圈残帧拼成畸变帧）。
+ */
+void App_BuildMap_ResetScanAccum(void);
 
 /**
  * @brief 查询后台任务是否有待执行的回环检测工作。

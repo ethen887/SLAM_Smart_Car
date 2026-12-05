@@ -75,6 +75,7 @@ typedef struct {
     uint16_t last_clear_ms[NAV_LOCAL_MAP_CELLS];
     uint8_t dyn_cost[NAV_LOCAL_MAP_CELLS];
     uint8_t static_cost[NAV_LOCAL_MAP_CELLS];
+    uint8_t active_bits[(NAV_LOCAL_MAP_CELLS + 7) / 8];
 } NavLocalMap;
 
 /**

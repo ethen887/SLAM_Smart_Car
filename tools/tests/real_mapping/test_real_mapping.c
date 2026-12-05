@@ -50,28 +50,51 @@ bool stm32_pose_at(uint64_t time_us, Stm32PoseDef *out) {
     return true;
 }
 
+static bool sim_pillar_present = true;
+static bool sim_moved_box_present = false;
+static bool sim_drop_east_wall = false;
+
 static float ray_room_dist(float x, float y, float ang)
 {
     float dx = cosf(ang), dy = sinf(ang), d = 7.0f;
-    if (dx > 1e-6f)  { float t = ( 2.5f - x) / dx; if (t > 0 && t < d) d = t; }
+    if (dx > 1e-6f && !sim_drop_east_wall) { float t = ( 2.5f - x) / dx; if (t > 0 && t < d) d = t; }
     if (dx < -1e-6f) { float t = (-2.5f - x) / dx; if (t > 0 && t < d) d = t; }
     if (dy > 1e-6f)  { float t = ( 2.5f - y) / dy; if (t > 0 && t < d) d = t; }
     if (dy < -1e-6f) { float t = (-2.5f - y) / dy; if (t > 0 && t < d) d = t; }
     // 非对称内柱 [-0.4, 0.3] x [-0.2, 0.8]
-    float p[4] = {-dx, dx, -dy, dy};
-    float q[4] = {x - (-0.4f), 0.3f - x, y - (-0.2f), 0.8f - y};
-    float tmin = 0.0f, tmax = d;
-    int ok = 1;
-    for (int k = 0; k < 4; ++k) {
-        if (fabsf(p[k]) < 1e-9f) { if (q[k] < 0.0f) { ok = 0; break; } }
-        else {
-            float t = q[k] / p[k];
-            if (p[k] < 0.0f) { if (t > tmin) tmin = t; }
-            else { if (t < tmax) tmax = t; }
-            if (tmin > tmax) { ok = 0; break; }
+    if (sim_pillar_present) {
+        float p[4] = {-dx, dx, -dy, dy};
+        float q[4] = {x - (-0.4f), 0.3f - x, y - (-0.2f), 0.8f - y};
+        float tmin = 0.0f, tmax = d;
+        int ok = 1;
+        for (int k = 0; k < 4; ++k) {
+            if (fabsf(p[k]) < 1e-9f) { if (q[k] < 0.0f) { ok = 0; break; } }
+            else {
+                float t = q[k] / p[k];
+                if (p[k] < 0.0f) { if (t > tmin) tmin = t; }
+                else { if (t < tmax) tmax = t; }
+                if (tmin > tmax) { ok = 0; break; }
+            }
         }
+        if (ok && tmin > 0.0f && tmin < d) d = tmin;
     }
-    if (ok && tmin > 0.0f && tmin < d) d = tmin;
+    // 赛前搬到新位置的障碍物 [0.6, 1.0] x [-1.4, -0.6]
+    if (sim_moved_box_present) {
+        float p[4] = {-dx, dx, -dy, dy};
+        float q[4] = {x - 0.6f, 1.0f - x, y - (-1.4f), -0.6f - y};
+        float tmin = 0.0f, tmax = d;
+        int ok = 1;
+        for (int k = 0; k < 4; ++k) {
+            if (fabsf(p[k]) < 1e-9f) { if (q[k] < 0.0f) { ok = 0; break; } }
+            else {
+                float t = q[k] / p[k];
+                if (p[k] < 0.0f) { if (t > tmin) tmin = t; }
+                else { if (t < tmax) tmax = t; }
+                if (tmin > tmax) { ok = 0; break; }
+            }
+        }
+        if (ok && tmin > 0.0f && tmin < d) d = tmin;
+    }
     return d;
 }
 
@@ -152,6 +175,132 @@ static void test_board_slam_adapter(void)
     latest_pose = (Stm32PoseDef){.x = -0.80f, .y = -0.92f, .yaw = 0.06f};
     assert(App_BuildMap_GetRobotPose(&est));
     assert(hypotf(est.x - 0.3f, est.y - 0.0f) < 0.04f);
+
+    // 验证导航实时更新模式：定位保持稳定，同时永久擦除搬走的旧障碍、2 帧确认新障碍且抗单帧噪点。
+    App_BuildMap_SetNavLiveUpdateMode(false);
+    // 多建 2 帧确保内柱与东墙的初始 log_odds 达到稳定占据（>= 1.5）
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    App_BuildMap_SetNavLiveUpdateMode(true);
+
+    // 地图原点锚定在 (-1.2, -1.0)：旧内柱 [-0.4, 0.3] x [-0.2, 0.8] -> 地图坐标 [0.80, 1.50] x [0.80, 1.80]
+    const int px0 = (int)floorf((0.76f - BUILD_MAP_ORIGIN_X) / BUILD_MAP_RESOLUTION);
+    const int px1 = (int)floorf((1.54f - BUILD_MAP_ORIGIN_X) / BUILD_MAP_RESOLUTION);
+    const int py0 = (int)floorf((0.76f - BUILD_MAP_ORIGIN_Y) / BUILD_MAP_RESOLUTION);
+    const int py1 = (int)floorf((1.84f - BUILD_MAP_ORIGIN_Y) / BUILD_MAP_RESOLUTION);
+    int pillar_idx = -1;
+    float pillar_max_log = -10.0f;
+    for (int gy = py0; gy <= py1; ++gy) {
+        for (int gx = px0; gx <= px1; ++gx) {
+            const int idx = gy * BUILD_MAP_WIDTH + gx;
+            if (g_build_map_cells[idx].observed && g_build_map_cells[idx].log_odds > pillar_max_log) {
+                pillar_max_log = g_build_map_cells[idx].log_odds;
+                pillar_idx = idx;
+            }
+        }
+    }
+    assert(pillar_idx >= 0 && pillar_max_log >= 1.5f);
+
+    // 新搬入障碍物左侧面真值 x=0.60, y=-1.0 -> 地图坐标 x=+1.80, y=0.0（恰在栅格边界，允许 ±1 格定位舍入）
+    const int new_gx = (int)floorf((1.80f - BUILD_MAP_ORIGIN_X) / BUILD_MAP_RESOLUTION);
+    const int new_gy = (int)floorf((0.00f - BUILD_MAP_ORIGIN_Y) / BUILD_MAP_RESOLUTION);
+    for (int dx = -1; dx <= 1; ++dx) {
+        const int idx = new_gy * BUILD_MAP_WIDTH + (new_gx + dx);
+        assert(g_build_map_cells[idx].observed && g_build_map_cells[idx].log_odds < 0.0f);
+    }
+
+    const uint32_t rev_before = g_build_map_obstacle_revision;
+    sim_pillar_present = false;
+    sim_moved_box_present = true;
+
+    // 第 1 帧扫描：新障碍物首次命中保持 < 0（既不触发规划障碍，也不在 PC 快照上产生单帧黑点噪点）
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    int new_idx = -1;
+    for (int dx = -1; dx <= 1; ++dx) {
+        const int idx = new_gy * BUILD_MAP_WIDTH + (new_gx + dx);
+        assert(g_build_map_cells[idx].log_odds < 0.0f);
+        if (g_build_map_cells[idx].log_odds > -0.5f) {
+            new_idx = idx;
+        }
+    }
+    assert(new_idx >= 0);
+
+    // 第 2 帧扫描：升至 (0, 1.5)，仍未达到规划占据阈值
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    assert(g_build_map_cells[new_idx].log_odds > 0.0f && g_build_map_cells[new_idx].log_odds < 1.5f);
+
+    // 第 3 帧扫描：连续 3 帧高置信平稳命中后正式确认写入主地图（>= 1.5）
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    assert(g_build_map_cells[new_idx].log_odds >= 1.5f);
+
+    // 急转弯帧（单圈角变化 > 0.10 rad）即使匹配成功也必须跳过写主地图，防止旋转拖尾涂脏地图
+    static Cell before_spin[BUILD_MAP_CELLS];
+    memcpy(before_spin, g_build_map_cells, sizeof(before_spin));
+    feed_n10_turn(-0.9f, -1.0f, 0.25f, -0.80f, -0.92f, 0.31f);
+    assert(memcmp(before_spin, g_build_map_cells, sizeof(before_spin)) == 0);
+    // 回到平稳朝向后继续正常清障
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+
+    // 连续再扫 4 帧：被搬走的旧内柱被永久彻底清除（log_odds < 0，规划与 PC 快照同步消失）
+    for (int k = 0; k < 4; ++k) {
+        feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    }
+    assert(g_build_map_cells[pillar_idx].log_odds < 0.0f);
+    assert(g_build_map_obstacle_revision > rev_before);
+
+    // 定位基准未被破坏，位姿依然准确
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x - 0.3f, est.y - 0.0f) < 0.04f);
+
+    // 东墙真值 x=2.5 -> 地图坐标 x=+3.70, y=+1.00；单帧漏测不能擦掉真墙
+    const int wall_gx = (int)floorf((3.70f - BUILD_MAP_ORIGIN_X) / BUILD_MAP_RESOLUTION);
+    const int wall_gy = (int)floorf((1.00f - BUILD_MAP_ORIGIN_Y) / BUILD_MAP_RESOLUTION);
+    int wall_idx = -1;
+    float wall_max_log = -10.0f;
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+            const int idx = (wall_gy + dy) * BUILD_MAP_WIDTH + (wall_gx + dx);
+            if (g_build_map_cells[idx].observed && g_build_map_cells[idx].log_odds > wall_max_log) {
+                wall_max_log = g_build_map_cells[idx].log_odds;
+                wall_idx = idx;
+            }
+        }
+    }
+    assert(wall_idx >= 0 && wall_max_log >= 1.5f);
+    sim_drop_east_wall = true;
+    feed_n10_turn(-0.9f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    assert(g_build_map_cells[wall_idx].log_odds >= 1.5f);
+
+    // 恢复模拟状态并验证导航期急刹打滑跟住、大滑移自动扩窗重定位，以及丢定位切回建图不叠画重影
+    sim_drop_east_wall = false;
+    sim_pillar_present = true;
+    sim_moved_box_present = false;
+    App_BuildMap_SetLocalizationMode(true);
+
+    // 1. 急刹打滑 15 cm（轮速里程计冻住不变，真实位置前滑 15 cm）：连续两圈内即高置信跟住不丢定位
+    // （第一圈可能夹带前一帧滑移前残余扇区，第二圈为完整滑移后扫描）
+    feed_n10_turn(-0.75f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    feed_n10_turn(-0.75f, -1.0f, 0.0f, -0.80f, -0.92f, 0.06f);
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x - 0.45f, est.y - 0.0f) < 0.05f);
+
+    // 2. 严重打滑 38 cm + 0.22 rad（超出常规 ±24 cm 窗）：连续失配后必须自动扩窗重定位找回真位姿
+    for (int k = 0; k < 5; ++k) {
+        feed_n10_turn(-0.37f, -1.0f, 0.22f, -0.80f, -0.92f, 0.06f);
+    }
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x - 0.83f, est.y - 0.0f) < 0.06f);
+    assert(fabsf(est.theta - 0.22f) < 0.06f);
+
+    // 3. 极端绑架态（旋转 1.4 rad 彻底失配，score < 0.25）下切回建图态，严禁把错位扫描叠画进主地图
+    App_BuildMap_ResetScanAccum();
+    App_BuildMap_SetNavLiveUpdateMode(false);
+    static Cell before_ghost[BUILD_MAP_CELLS];
+    memcpy(before_ghost, g_build_map_cells, sizeof(before_ghost));
+    feed_n10_turn(-0.37f, -1.0f, 1.62f, -0.80f, -0.92f, 0.06f);
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
+
+    App_BuildMap_ResetScanAccum();
 }
 
 int main(void)

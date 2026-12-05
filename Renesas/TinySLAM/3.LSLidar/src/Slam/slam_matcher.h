@@ -108,4 +108,10 @@ bool SlamMatcher_Match(const SlamMatcherGrid *grid, const SlamScan *scan,
                        Pose initial_pose, const SlamMatcherConfig *cfg,
                        SlamMatchResult *result);
 
+/**
+ * @brief 用统一的双线性插值口径评估指定位姿的似然得分与高似然点占比。
+ */
+void SlamMatcher_EvaluateScore(const SlamMatcherGrid *grid, const SlamScan *scan,
+                               Pose pose, float *out_score, float *out_hit_ratio);
+
 #endif

@@ -376,6 +376,65 @@ void NavLocalMap_UpdateRays(NavLocalMap *lm, Pose pose, const Ray *rays, int cou
     }
 }
 
+static bool is_adjacent_to_static_lethal(const NavLocalMap *lm, int lx, int ly)
+{
+    /* 2 格（8 cm）内的命中视为静态墙体本身的定位抖动，不再重复膨胀，避免墙面被动态层假性加厚。 */
+    for (int dy = -2; dy <= 2; ++dy) {
+        const int ny = ly + dy;
+        if (ny < 0 || ny >= NAV_LOCAL_MAP_SIZE) continue;
+        const int row = ny * NAV_LOCAL_MAP_SIZE;
+        for (int dx = -2; dx <= 2; ++dx) {
+            const int nx = lx + dx;
+            if (nx < 0 || nx >= NAV_LOCAL_MAP_SIZE) continue;
+            if (lm->static_cost[row + nx] == NAV_COST_LETHAL) return true;
+        }
+    }
+    return false;
+}
+
+static inline bool dyn_bit_get(const uint8_t *bits, int idx)
+{
+    return (bits[idx >> 3] & (uint8_t)(1U << (idx & 7))) != 0U;
+}
+
+static inline void dyn_bit_set(uint8_t *bits, int idx)
+{
+    bits[idx >> 3] |= (uint8_t)(1U << (idx & 7));
+}
+
+static int count_dyn_support_neighbors(const NavLocalMap *lm, const uint8_t *active_bits,
+                                       int lx, int ly, int *first_nx, int *first_ny)
+{
+    int count = 0;
+    for (int dy = -1; dy <= 1; ++dy) {
+        const int ny = ly + dy;
+        if (ny < 0 || ny >= NAV_LOCAL_MAP_SIZE) continue;
+        const int row = ny * NAV_LOCAL_MAP_SIZE;
+        for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) continue;
+            const int nx = lx + dx;
+            if (nx < 0 || nx >= NAV_LOCAL_MAP_SIZE) continue;
+            const int nidx = row + nx;
+            if (!dyn_bit_get(active_bits, nidx) && lm->static_cost[nidx] != NAV_COST_LETHAL) continue;
+            if (count == 0 && first_nx && first_ny) {
+                *first_nx = nx;
+                *first_ny = ny;
+            }
+            if (++count >= 2) return count;
+        }
+    }
+    return count;
+}
+
+/** @brief 过滤 4~8 cm 孤立雷达飞点/碎点：仅对 8-连通格数 >= 3（含贴靠静态墙的连续凸起）的真实动态障碍膨胀。 */
+static bool dyn_cell_supported(const NavLocalMap *lm, const uint8_t *active_bits, int lx, int ly)
+{
+    int nx = 0, ny = 0;
+    const int deg = count_dyn_support_neighbors(lm, active_bits, lx, ly, &nx, &ny);
+    if (deg >= 2) return true;
+    return deg == 1 && count_dyn_support_neighbors(lm, active_bits, nx, ny, NULL, NULL) >= 2;
+}
+
 void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms)
 {
     if (!lm || !lm->initialized || !lm->has_origin) return;
@@ -393,6 +452,9 @@ void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms)
     }
     if (lm->static_dirty) rebuild_static_cost(lm);
 
+    /* 第一遍：筛选未过期、非贴墙单帧抖动的候选动态命中格写入 2 KB 位图（置于对象内避免占用任务栈）。 */
+    uint8_t *const active_bits = lm->active_bits;
+    memset(active_bits, 0, sizeof(lm->active_bits));
     for (int ly = 0; ly < NAV_LOCAL_MAP_SIZE; ++ly) {
         const int base = ly * NAV_LOCAL_MAP_SIZE;
         for (int lx = 0; lx < NAV_LOCAL_MAP_SIZE; ++lx) {
@@ -404,10 +466,22 @@ void NavLocalMap_RebuildDynamic(NavLocalMap *lm, uint32_t now_ms)
                 lm->hit_conf[idx] = 0U;
                 continue;
             }
-            /* 静态障碍中心已由静态层膨胀，复测同一格无需触发动态绕行。 */
-            /* 首次命中立即影响制动，只有重复命中才保留较长的遮挡记忆。 */
-            if ((age < RECENT_HIT_TIMEOUT_MS || conf >= lm->cfg.confirm_threshold) &&
-                lm->static_cost[idx] < NAV_COST_LETHAL) {
+            const bool confirmed = conf >= lm->cfg.confirm_threshold;
+            const bool recent_open = age < RECENT_HIT_TIMEOUT_MS;
+            if ((confirmed || recent_open) && lm->static_cost[idx] < NAV_COST_LETHAL &&
+                !is_adjacent_to_static_lethal(lm, lx, ly)) {
+                dyn_bit_set(active_bits, idx);
+            }
+        }
+    }
+
+    /* 第二遍：剔除 1~2 格（4~8 cm）孤立飞点和小杂点，仅对有效尺寸障碍执行膨胀。 */
+    for (int ly = 0; ly < NAV_LOCAL_MAP_SIZE; ++ly) {
+        const int base = ly * NAV_LOCAL_MAP_SIZE;
+        for (int lx = 0; lx < NAV_LOCAL_MAP_SIZE; ++lx) {
+            const int idx = base + lx;
+            if (!dyn_bit_get(active_bits, idx)) continue;
+            if (dyn_cell_supported(lm, active_bits, lx, ly)) {
                 stamp_kernel(lm->dyn_cost, lx, ly, lm, false);
             }
         }

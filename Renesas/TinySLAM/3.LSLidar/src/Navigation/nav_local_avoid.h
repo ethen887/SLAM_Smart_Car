@@ -37,8 +37,7 @@ typedef enum {
     NAV_AVOID_ACTION_DRIVE = 1,        /**< 使用输出速度 (v, w)（含正向绕行与负向倒车）。 */
     NAV_AVOID_ACTION_BRAKE = 2,        /**< 直接下发底盘制动。 */
     NAV_AVOID_ACTION_REPLAN = 3,       /**< 请求融合局部障碍的全局重规划。 */
-    NAV_AVOID_ACTION_BLOCKED = 4,      /**< 局部脱困阶段结束，交给应用层制动等待和重规划。 */
-    NAV_AVOID_ACTION_BYPASS = 5        /**< 停车距离外已有障碍，可减速搜索连续绕行路线。 */
+    NAV_AVOID_ACTION_BLOCKED = 4       /**< 局部脱困阶段结束，交给应用层制动等待和重规划。 */
 } NavAvoidAction;
 
 /** @brief 动态避障控制器参数。 */
@@ -94,6 +93,7 @@ typedef struct {
     float backup_timer_s;
     float backup_settle_timer_s;
     bool recovery_checked;         /**< 当前受阻阶段已尝试回退，留给重规划处理。 */
+    bool escaping;                  /**< 起步或停车时车体落入膨胀区且无倒车足迹，正在低速驶出膨胀区。 */
     bool route_replan;              /**< 当前制动由前方原路线被占用触发。 */
     float scan_timer_s;
     float stall_ref_x;
@@ -112,7 +112,6 @@ typedef struct {
     NavAvoidMode mode;
     float v;
     float w;
-    float first_blocked_s; /**< 首个受阻位置的路径累计弧长，仅 BYPASS 使用。 */
 } NavAvoidOutput;
 
 /**

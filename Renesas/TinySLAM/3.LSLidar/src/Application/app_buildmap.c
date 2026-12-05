@@ -30,10 +30,8 @@ typedef struct {
     uint8_t loop_lik_coarse[BUILD_MAP_CELLS];
     uint8_t plan_costs[BUILD_MAP_CELLS];
     uint8_t plan_marks[BUILD_MAP_CELLS];
-    union {
-        uint32_t wall_queue[BUILD_MAP_CELLS];
-        float potential[BUILD_MAP_CELLS];
-    } plan_scratch;
+    float plan_potential[BUILD_MAP_CELLS];
+    uint32_t snapshot_wall_queue[BUILD_MAP_SNAPSHOT_CELLS]; /**< 专供地图快照墙面分类使用，避免与异步规划竞争。 */
     SlamKeyframe keyframes[SLAM_BOARD_MAX_KEYFRAMES];
     Pose opt_poses[SLAM_BOARD_MAX_KEYFRAMES];
     SlamGraphEdge edges[SLAM_BOARD_MAX_EDGES];
@@ -93,6 +91,7 @@ uint32_t g_build_map_skipped_no_pose;
 uint32_t g_build_map_stream_dropped;
 bool g_build_map_send_raw_rays = false;
 uint32_t g_build_map_snapshots_sent;
+volatile uint32_t g_build_map_obstacle_revision;
 uint32_t g_slam_scans;
 uint32_t g_slam_keyframes;
 uint32_t g_slam_loop_closures;
@@ -112,6 +111,7 @@ static void record_map_swap(void)
 {
     map_swap_us = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
     map_revision++;
+    g_build_map_obstacle_revision++;
 }
 
 static bool send_map_packet(uint8_t *packet, unsigned payload_size)
@@ -178,7 +178,7 @@ void App_BuildMap_BorrowPlanBuffers(BuildMapPlanBuffers *buffers)
     *buffers = (BuildMapPlanBuffers){
         s_sdram_pool->plan_costs,
         s_sdram_pool->plan_marks,
-        s_sdram_pool->plan_scratch.potential
+        s_sdram_pool->plan_potential
     };
 }
 
@@ -262,7 +262,7 @@ void App_BuildMap_PublishSnapshot(void)
 
     if (map_classify_walls(snap_obs, SW, SH,
                            g_build_map.c.resolution * (float)BUILD_MAP_SNAPSHOT_STEP,
-                           snap_scratch, s_sdram_pool->plan_scratch.wall_queue,
+                           snap_scratch, s_sdram_pool->snapshot_wall_queue,
                            BUILD_MAP_SNAPSHOT_CELLS)) {
         return;
     }
@@ -333,6 +333,7 @@ void App_BuildMap_Init(void)
     g_build_map_skipped_no_pose = 0;
     g_build_map_stream_dropped = 0;
     g_build_map_snapshots_sent = 0;
+    g_build_map_obstacle_revision = 0;
     map_revision = 0;
     map_swap_us = 0;
     diagnostic_event_id = diagnostic_dropped = 0;
@@ -417,6 +418,19 @@ void App_BuildMap_SetLocalizationMode(bool localization_only)
     if (!map_ready) return;
     Slam_SetMode(&s_sdram_pool->engine,
                  localization_only ? SLAM_MODE_LOCALIZATION : SLAM_MODE_MAPPING);
+}
+
+void App_BuildMap_SetNavLiveUpdateMode(bool enabled)
+{
+    if (!map_ready) return;
+    Slam_SetMode(&s_sdram_pool->engine,
+                 enabled ? SLAM_MODE_NAV_UPDATE : SLAM_MODE_MAPPING);
+}
+
+void App_BuildMap_ResetScanAccum(void)
+{
+    if (!map_ready) return;
+    SlamScanAccum_Reset(&s_fast_sram.accum);
 }
 
 void App_BuildMap_SetRayObserver(AppBuildMapRayObserver observer, void *ctx)
@@ -520,7 +534,8 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
         return;
     }
 
-    // 导航/定位期冻结地图但仍继续用雷达匹配刷新 map_T_odom 反馈；建图期同步更新地图与关键帧
+    // 导航/定位期继续用雷达匹配刷新 map_T_odom 反馈；先通知避障层再跑前端匹配，
+    // 防止前端匹配耗时把本拍实时雷达包拖成“过期”导致 NAV_WAIT_LIDAR 死锁。
     Pose send_pose = pose;
     if (s_sdram_pool->engine.initialized) {
         Slam_OdomToMapPose(&s_sdram_pool->engine, pose, &send_pose);
@@ -528,12 +543,17 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
     have_map_pose = true;
     last_map_pose = send_pose;
 
+    if (ray_observer) {
+        ray_observer(send_pose, rays, valid, observed_at_us, ray_observer_ctx);
+    }
+
     if (SlamScanAccum_PushPacket(&s_fast_sram.accum, rays, valid, pose,
                                  &s_fast_sram.front_scan)) {
         SlamEngine *engine = &s_sdram_pool->engine;
         Pose predicted = s_fast_sram.front_scan.odom_pose;
         const bool initialized = Slam_OdomToMapPose(engine, predicted, &predicted);
         const uint32_t accepted_before = engine->stats.frontend_accepted;
+        const uint32_t nav_changes_before = engine->stats.nav_obstacles_added + engine->stats.nav_obstacles_cleared;
         Pose corrected = pose;
         uint64_t t0 = g_timestamp_ready ? gpt_get_timestamp_us() : 0U;
         bool stepped = Slam_FrontendStep(engine, &s_fast_sram.front_scan, &corrected);
@@ -541,6 +561,9 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             g_slam_frontend_us = (uint32_t)(gpt_get_timestamp_us() - t0);
         }
         if (stepped) {
+            if (engine->stats.nav_obstacles_added + engine->stats.nav_obstacles_cleared != nav_changes_before) {
+                g_build_map_obstacle_revision++;
+            }
             sync_front_view();
             last_map_pose = corrected;
             send_pose = corrected;
@@ -553,9 +576,6 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             if (engine->stats.frontend_accepted != accepted_before) flags |= SLAM_LOG_ACCEPTED;
             send_slam_diagnostic(SLAM_LOG_MATCH, flags, t0, predicted, corrected, match);
         }
-    }
-    if (ray_observer) {
-        ray_observer(send_pose, rays, valid, observed_at_us, ray_observer_ctx);
     }
     if (g_build_map_send_raw_rays) {
         App_BuildMap_Send(&send_pose, rays, (uint8_t)valid);

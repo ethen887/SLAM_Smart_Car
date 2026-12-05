@@ -16,7 +16,7 @@ void NavVelocityProfile_DefaultConfig(NavVelocityProfileConfig *cfg)
     if (!cfg) return;
     cfg->max_linear_vel_mps = NAV_DEFAULT_CRUISE_LINEAR_MPS;
     cfg->min_linear_vel_mps = NAV_DEFAULT_PASSAGE_LINEAR_MPS;
-    cfg->max_angular_vel_rps = NAV_CHASSIS_MAX_ANGULAR_RPS;
+    cfg->max_angular_vel_rps = NAV_DEFAULT_ANGULAR_RPS;
     cfg->wheel_track_m = 0.15f;
     cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
     cfg->max_accel_mps2 = NAV_DEFAULT_ACCEL_MPS2;

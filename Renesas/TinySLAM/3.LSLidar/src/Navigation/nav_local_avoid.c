@@ -15,7 +15,7 @@ void NavLocalAvoid_DefaultConfig(NavLocalAvoidConfig *cfg)
     cfg->max_rejoin_search_m = 1.80f;
     cfg->avoid_max_linear_mps = 0.50f;
     cfg->avoid_min_linear_mps = NAV_DEFAULT_PASSAGE_LINEAR_MPS;
-    cfg->max_angular_vel_rps = NAV_CHASSIS_MAX_ANGULAR_RPS;
+    cfg->max_angular_vel_rps = NAV_DEFAULT_ANGULAR_RPS;
     cfg->wheel_track_m = 0.15f;
     cfg->max_wheel_linear_mps = NAV_CHASSIS_MAX_LINEAR_MPS;
     cfg->max_accel_mps2 = NAV_DEFAULT_ACCEL_MPS2;
@@ -220,6 +220,17 @@ static bool short_arc_safe(Pose pose, float v, float w, float measured_v, float 
             return false;
         }
     }
+
+    /* 同时校核突发急刹（角速度归零）时的直行滑行制动包络，防止绕障切角刹停时惯性滑入障碍。 */
+    const float straight_stop = speed * speed / (2.0f * decel) + speed * 0.06f + 0.02f;
+    const unsigned straight_steps = (unsigned)ceilf(straight_stop / 0.02f);
+    const float ux = cosf(pose.theta), uy = sinf(pose.theta);
+    for (unsigned i = 1U; i <= straight_steps; ++i) {
+        const float d = straight_stop * ((float)i / (float)straight_steps);
+        if (query_cost(fused_fn, fused_ctx, pose.x + d * ux, pose.y + d * uy) >= NAV_COST_INSCRIBED) {
+            return false;
+        }
+    }
     return true;
 }
 
@@ -229,8 +240,9 @@ static void limit_and_clamp_cmd(float target_v, float target_w, float last_v, fl
 {
     const float v_lo = fmaxf(0.0f, last_v - cfg->max_decel_mps2 * dt);
     const float launch_v = fminf(target_v, cfg->avoid_min_linear_mps);
-    const float v_hi = fminf(cfg->avoid_max_linear_mps,
-                             fmaxf(last_v + cfg->max_accel_mps2 * dt, launch_v));
+    const float v_hi = fmaxf(v_lo,
+                             fminf(cfg->avoid_max_linear_mps,
+                                   fmaxf(last_v + cfg->max_accel_mps2 * dt, launch_v)));
     float v_cmd = clampf(target_v, v_lo, v_hi);
 
     const bool reducing_spin = (fabsf(target_w) < fabsf(last_w)) || (target_w * last_w < 0.0f);
@@ -238,6 +250,12 @@ static void limit_and_clamp_cmd(float target_v, float target_w, float last_v, fl
     const float dw = reducing_spin ? (2.5f * dw_base) : dw_base;
     float w_cmd = clampf(target_w, last_w - dw, last_w + dw);
     w_cmd = clampf(w_cmd, -cfg->max_angular_vel_rps, cfg->max_angular_vel_rps);
+
+    /* 低速起步切入急转圆弧时按实际角速度比例同步线速度，保持安全转弯半径不外飘撞障。 */
+    if (last_v < cfg->avoid_min_linear_mps && fabsf(target_w) > 0.45f && fabsf(w_cmd) < fabsf(target_w)) {
+        const float ratio = fabsf(w_cmd) / fabsf(target_w);
+        v_cmd = fmaxf(v_lo, fminf(v_cmd, target_v * ratio));
+    }
 
     const float half_track = 0.5f * cfg->wheel_track_m;
     const float wheel_req = v_cmd + half_track * fabsf(w_cmd);
@@ -262,7 +280,9 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
         0.0f, 0.45f, -0.45f, 0.90f, -0.90f,
         1.50f, -1.50f, 2.20f, -2.20f, 3.20f, -3.20f
     };
-    enum { ROLLOUT_STEPS = 14 };
+    enum { ROLLOUT_STEPS = 35 };
+    const float sim_dt = 0.04f;
+    const float max_rollout_turn_rad = 1.5707963f;
 
     const float v_fast = clampf(v_ref, cfg->avoid_min_linear_mps, cfg->avoid_max_linear_mps);
     float v_tiers[3];
@@ -292,21 +312,39 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                 if (vc < 0.06f) continue;
             }
 
-            const float d_horizon = clampf(vc * 1.4f + 0.30f, 0.35f, 0.90f);
-            const float step_d = d_horizon / (float)ROLLOUT_STEPS;
-            const float step_dt = step_d / vc;
-            const float dth = wc * step_dt;
+            /* 本拍实际执行指令必须先通过短距停车包络校核。 */
+            float v_lim, w_lim;
+            limit_and_clamp_cmd(vc, wc, last_v, last_w, dt, cfg, &v_lim, &w_lim);
+            if (v_lim < 0.01f) continue;
+            if (!short_arc_safe(pose, v_lim, w_lim, current_v,
+                                cfg->max_decel_mps2, fused_fn, fused_ctx)) continue;
 
+            /* 沿真实加减速/角加速斜坡按固定时间步前向推演（1.4 s），低速档补齐至少 0.55 m 净空前瞻。 */
             float cx = pose.x, cy = pose.y, cth = pose.theta;
+            float sim_v = v_lim, sim_w = w_lim;
+            float turned = 0.0f;
+            float traveled = 0.0f;
             float max_c = 0.0f;
             float sum_c = 0.0f;
+            int cost_samples = 0;
+            float min_dist_g = 1e30f;
+            float eval_x = cx, eval_y = cy, eval_th = cth;
             bool collided = false;
 
             for (int s = 0; s < ROLLOUT_STEPS; ++s) {
-                const float mid_th = cth + 0.5f * dth;
+                const float step_t = (s == 0) ? dt : sim_dt;
+                if (s > 0) {
+                    const float target_w = (turned >= max_rollout_turn_rad) ? 0.0f : wc;
+                    limit_and_clamp_cmd(vc, target_w, sim_v, sim_w, sim_dt, cfg, &sim_v, &sim_w);
+                }
+                const float step_d = sim_v * step_t;
+                const float step_dth = sim_w * step_t;
+                const float mid_th = cth + 0.5f * step_dth;
                 cx += step_d * cosf(mid_th);
                 cy += step_d * sinf(mid_th);
-                cth += dth;
+                cth += step_dth;
+                turned += fabsf(step_dth);
+                traveled += step_d;
 
                 const uint8_t c = query_cost(fused_fn, fused_ctx, cx, cy);
                 if (c >= NAV_COST_INSCRIBED) {
@@ -316,15 +354,49 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                 const float fc = (float)c;
                 if (fc > max_c) max_c = fc;
                 sum_c += fc;
-            }
-            if (collided) continue;
+                ++cost_samples;
 
-            const float avg_c = sum_c / (float)ROLLOUT_STEPS;
-            const float dx_g = rx - cx;
-            const float dy_g = ry - cy;
-            const float dist_g = hypotf(dx_g, dy_g);
-            const float target_heading = (dist_g > 0.05f) ? atan2f(dy_g, dx_g) : cth;
-            const float yaw_err = fabsf(wrap_angle(cth - target_heading));
+                const float d_now = hypotf(rx - cx, ry - cy);
+                if (d_now <= min_dist_g) {
+                    min_dist_g = d_now;
+                    eval_x = cx;
+                    eval_y = cy;
+                    eval_th = cth;
+                }
+            }
+            if (!collided && traveled < 0.55f) {
+                const float ux = cosf(cth), uy = sinf(cth);
+                while (traveled < 0.55f) {
+                    const float ext_d = fminf(0.03f, 0.55f - traveled);
+                    cx += ext_d * ux;
+                    cy += ext_d * uy;
+                    traveled += ext_d;
+                    const uint8_t c = query_cost(fused_fn, fused_ctx, cx, cy);
+                    if (c >= NAV_COST_INSCRIBED) {
+                        collided = true;
+                        break;
+                    }
+                    const float fc = (float)c;
+                    if (fc > max_c) max_c = fc;
+                    sum_c += fc;
+                    ++cost_samples;
+                    const float d_now = hypotf(rx - cx, ry - cy);
+                    if (d_now <= min_dist_g) {
+                        min_dist_g = d_now;
+                        eval_x = cx;
+                        eval_y = cy;
+                        eval_th = cth;
+                    }
+                }
+            }
+            if (collided || cost_samples == 0) continue;
+
+            const float avg_c = sum_c / (float)cost_samples;
+            const float dx_g = rx - eval_x;
+            const float dy_g = ry - eval_y;
+            const float dist_g = min_dist_g;
+            const float target_heading = (dist_g > 0.05f) ? atan2f(dy_g, dx_g) : eval_th;
+            const float yaw_err = fabsf(wrap_angle(eval_th - target_heading));
 
             float score = 1.6f * (max_c / 252.0f) + 0.8f * (avg_c / 252.0f);
             score += 2.2f * dist_g;
@@ -336,10 +408,6 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
             }
 
             if (!found || score < best_cost) {
-                float v_lim, w_lim;
-                limit_and_clamp_cmd(vc, wc, last_v, last_w, dt, cfg, &v_lim, &w_lim);
-                if (!short_arc_safe(pose, v_lim, w_lim, current_v,
-                                    cfg->max_decel_mps2, fused_fn, fused_ctx)) continue;
                 found = true;
                 best_cost = score;
                 best_target_w = wc;
@@ -354,6 +422,130 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
     if (best_target_w > 0.20f) avoid->side_bias = 1;
     else if (best_target_w < -0.20f) avoid->side_bias = -1;
 
+    return true;
+}
+
+/** @brief 停稳且正面贴近宽障碍时，在安全足迹内原地转向寻找侧向畅通出口。 */
+static bool select_pivot_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float ry,
+                             float last_w, float dt,
+                             NavAvoidCostFn fused_fn, void *fused_ctx,
+                             const NavLocalAvoidConfig *cfg,
+                             float *out_v, float *out_w)
+{
+    static const float deltas[8] = {
+        0.45f, -0.45f, 0.85f, -0.85f, 1.25f, -1.25f, 1.65f, -1.65f
+    };
+    const float req_clear_m = 0.50f;
+    const float probe_max_m = 0.85f;
+    const float step_m = 0.04f;
+
+    bool found = false;
+    float best_score = 1e30f;
+    float best_delta = 0.0f;
+
+    for (int i = 0; i < 8; ++i) {
+        const float delta = deltas[i];
+        const float th = wrap_angle(pose.theta + delta);
+        const float ux = cosf(th), uy = sinf(th);
+        float max_c = 0.0f, sum_c = 0.0f;
+        int req_steps = 0;
+        float free_d = 0.0f;
+        bool blocked_req = false;
+
+        for (float d = step_m; d <= probe_max_m + 1e-4f; d += step_m) {
+            const uint8_t c = query_cost(fused_fn, fused_ctx, pose.x + d * ux, pose.y + d * uy);
+            if (c >= NAV_COST_INSCRIBED) {
+                if (d <= req_clear_m + 1e-4f) blocked_req = true;
+                break;
+            }
+            free_d = d;
+            if (d <= req_clear_m + 1e-4f) {
+                const float fc = (float)c;
+                if (fc > max_c) max_c = fc;
+                sum_c += fc;
+                ++req_steps;
+            }
+        }
+        if (blocked_req || req_steps == 0) continue;
+
+        const float ex = pose.x + req_clear_m * ux;
+        const float ey = pose.y + req_clear_m * uy;
+        const float dist_g = hypotf(rx - ex, ry - ey);
+        const float avg_c = sum_c / (float)req_steps;
+        float score = 1.4f * (max_c / 252.0f) + 0.6f * (avg_c / 252.0f);
+        score += 1.5f * dist_g + 0.60f * fabsf(delta);
+        score -= 0.30f * fmaxf(0.0f, free_d - req_clear_m);
+        if (avoid->side_bias != 0 && (delta * (float)avoid->side_bias) < 0.0f) {
+            score += 1.20f;
+        }
+        if (!found || score < best_score) {
+            found = true;
+            best_score = score;
+            best_delta = delta;
+        }
+    }
+    if (!found) return false;
+
+    avoid->side_bias = (best_delta >= 0.0f) ? 1 : -1;
+    const float sign = (best_delta >= 0.0f) ? 1.0f : -1.0f;
+    const float max_rot = fminf(1.50f, cfg->max_angular_vel_rps);
+    const float w_target = sign * fminf(max_rot, fmaxf(0.55f, 2.2f * fabsf(best_delta)));
+    const float dw = cfg->max_angular_accel_rps2 * dt;
+    *out_v = 0.0f;
+    *out_w = clampf(w_target, last_w - dw, last_w + dw);
+    return true;
+}
+
+/** @brief 车体已落入膨胀区且没有可用倒车足迹时，全周搜索最短驶出方向：
+ *         先原地转向该方向，再以低速前进，沿途不得穿过致命格或未知格。 */
+static bool select_escape_cmd(Pose pose, float rx, float ry, float last_w, float dt,
+                              NavAvoidCostFn fused_fn, void *fused_ctx,
+                              const NavLocalAvoidConfig *cfg, float *out_v, float *out_w)
+{
+    enum { DIRS = 16 };
+    const float max_escape_m = 0.45f;
+    const float step_m = 0.03f;
+    bool found = false;
+    float best_score = 1e30f, best_delta = 0.0f;
+    for (int i = 0; i < DIRS; ++i) {
+        const float delta = wrap_angle(6.2831853f * (float)i / (float)DIRS);
+        const float th = pose.theta + delta;
+        const float ux = cosf(th), uy = sinf(th);
+        float free_at = -1.0f;
+        for (float d = step_m; d <= max_escape_m + 1e-4f; d += step_m) {
+            const uint8_t c = query_cost(fused_fn, fused_ctx, pose.x + d * ux, pose.y + d * uy);
+            if (c >= NAV_COST_LETHAL) break;
+            if (c < NAV_COST_INSCRIBED) { free_at = d; break; }
+        }
+        if (free_at < 0.0f) continue;
+        /* 驶出点之后还要有一段空闲，避免钻进窄缝。 */
+        bool room = true;
+        for (float d = free_at + step_m; d <= free_at + 0.12f; d += step_m) {
+            if (query_cost(fused_fn, fused_ctx, pose.x + d * ux, pose.y + d * uy) >= NAV_COST_INSCRIBED) {
+                room = false;
+                break;
+            }
+        }
+        if (!room) continue;
+        const float ex = pose.x + free_at * ux, ey = pose.y + free_at * uy;
+        const float score = 2.0f * free_at + 0.35f * fabsf(delta) + 0.6f * hypotf(rx - ex, ry - ey);
+        if (!found || score < best_score) {
+            found = true;
+            best_score = score;
+            best_delta = delta;
+        }
+    }
+    if (!found) return false;
+    const float dw = cfg->max_angular_accel_rps2 * dt;
+    if (fabsf(best_delta) > 0.30f) {
+        const float sign = best_delta >= 0.0f ? 1.0f : -1.0f;
+        const float w_target = sign * fminf(1.50f, fmaxf(0.60f, 2.0f * fabsf(best_delta)));
+        *out_v = 0.0f;
+        *out_w = clampf(w_target, last_w - dw, last_w + dw);
+    } else {
+        *out_v = fminf(0.10f, cfg->avoid_min_linear_mps);
+        *out_w = clampf(2.0f * best_delta, last_w - dw, last_w + dw);
+    }
     return true;
 }
 
@@ -522,7 +714,6 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     out->mode = NAV_AVOID_WAIT;
     out->v = 0.0f;
     out->w = 0.0f;
-    out->first_blocked_s = INFINITY;
 
     if (!avoid || !path || !profile || !io_target || path->count <= 0 ||
         profile->count != path->count || !isfinite(pose.x) || !isfinite(pose.y) ||
@@ -605,55 +796,129 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         out->mode = NAV_AVOID_SCAN;
         out->v = 0.0f;
         out->w = 0.0f;
-        if (avoid->scan_timer_s >= settle_s && avoid->replan_cooldown_timer_s <= 0.0f) {
-            if (avoid->replan_attempts >= local_cfg.max_replan_attempts) {
-                out->action = NAV_AVOID_ACTION_BLOCKED;
+        if (!inside_obstacle) avoid->escaping = false;
+        if (inside_obstacle && pose_cost != NAV_COST_UNKNOWN &&
+            (avoid->escaping || avoid->scan_timer_s >= settle_s)) {
+            /* 不重规划且无倒车足迹时，必须自己驶出膨胀区，否则会永久卡死在重扫态。 */
+            float ev = 0.0f, ew = 0.0f;
+            float erx = pose.x, ery = pose.y;
+            find_rejoin_point(path, profile, nearest, local_cfg.rejoin_lookahead_m,
+                              local_cfg.max_rejoin_search_m, fused_cost_fn, fused_ctx, &erx, &ery);
+            if (select_escape_cmd(pose, erx, ery, last_w, dt, fused_cost_fn, fused_ctx,
+                                  &local_cfg, &ev, &ew)) {
+                avoid->escaping = true;
+                out->action = NAV_AVOID_ACTION_DRIVE;
+                out->v = ev;
+                out->w = ew;
                 return;
             }
-            out->action = NAV_AVOID_ACTION_REPLAN;
-            return;
+            avoid->escaping = false;
+        }
+        if (avoid->scan_timer_s >= settle_s && !inside_obstacle) {
+            const float scan_blocked_s = corridor_first_blocked(
+                path, profile, nearest, local_cfg.corridor_lookahead_m, fused_cost_fn, fused_ctx);
+            const bool scan_route_blocked = isfinite(scan_blocked_s);
+            if (!scan_route_blocked && !tracker_blocked &&
+                short_arc_safe(pose, local_cfg.avoid_min_linear_mps, 0.0f, measured_v,
+                               local_cfg.max_decel_mps2, fused_cost_fn, fused_ctx)) {
+                avoid->mode = NAV_AVOID_PASS_THROUGH;
+                avoid->side_bias = 0;
+                avoid->clear_timer_s = 0.0f;
+                avoid->wait_timer_s = 0.0f;
+                avoid->stuck_timer_s = 0.0f;
+                avoid->scan_timer_s = 0.0f;
+                avoid->recovery_checked = false;
+                avoid->route_replan = false;
+                avoid->detour_origin_valid = false;
+                out->action = NAV_AVOID_ACTION_PASS_THROUGH;
+                out->mode = NAV_AVOID_PASS_THROUGH;
+                return;
+            }
+            /* 倒车或卡死停稳后不改写全局路径：若已脱离障碍区且局部有出口，在重试上限内重新尝试局部绕障。 */
+            if (avoid->replan_cooldown_timer_s <= 0.0f &&
+                avoid->replan_attempts < local_cfg.max_replan_attempts) {
+                const float scan_blocked_dist = scan_route_blocked
+                                                    ? (scan_blocked_s - profile->s_m[nearest])
+                                                    : local_cfg.rejoin_lookahead_m;
+                const float scan_rejoin_start = scan_route_blocked
+                                                    ? fminf(local_cfg.max_rejoin_search_m,
+                                                            fmaxf(local_cfg.rejoin_lookahead_m, scan_blocked_dist + 0.40f))
+                                                    : local_cfg.rejoin_lookahead_m;
+                float srx = pose.x, sry = pose.y;
+                find_rejoin_point(path, profile, nearest, scan_rejoin_start,
+                                  local_cfg.max_rejoin_search_m, fused_cost_fn, fused_ctx, &srx, &sry);
+                float dv = 0.0f, dw = 0.0f;
+                if (select_detour_cmd(avoid, pose, srx, sry, profile->v_limit[nearest],
+                                      0.0f, 0.0f, measured_v, dt,
+                                      fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw) ||
+                    select_pivot_cmd(avoid, pose, srx, sry, 0.0f, dt,
+                                     fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw)) {
+                    avoid->mode = NAV_AVOID_DETOUR;
+                    avoid->scan_timer_s = 0.0f;
+                    avoid->wait_timer_s = 0.0f;
+                    avoid->stuck_timer_s = 0.0f;
+                    avoid->clear_timer_s = 0.0f;
+                    avoid->route_replan = false;
+                    avoid->detour_origin_valid = false;
+                    out->action = NAV_AVOID_ACTION_DRIVE;
+                    out->mode = NAV_AVOID_DETOUR;
+                    out->v = dv;
+                    out->w = dw;
+                    return;
+                }
+                avoid->replan_cooldown_timer_s = 0.50f;
+            }
         }
         out->action = NAV_AVOID_ACTION_BRAKE;
         return;
     }
 
-    /* 路线实质受阻时优先重新搜索同一终点，停稳前继续制动。 */
+    /* 仅在停车距离内前方被障碍挡住或纯跟踪防撞触发时才切入局部动态避障；
+     * 其余时间严格直通沿既定路线行驶，绝不主动动态改道。 */
     const float speed = fmaxf(0.0f, fmaxf(last_v, measured_v));
     const float decel = fminf(local_cfg.max_decel_mps2, NAV_BRAKE_DECEL_MPS2);
     const float stop_dist = speed * speed / (2.0f * decel) + NAV_BRAKE_REACTION_S * speed + NAV_BRAKE_MARGIN_M;
     const float stop_lookahead = fminf(NAV_BRAKE_LOOKAHEAD_M, fmaxf(0.30f, stop_dist));
-    const float bypass_preview_m = 0.55f;
     const float lookahead = avoid->mode == NAV_AVOID_PASS_THROUGH
-                                ? stop_lookahead + bypass_preview_m
+                                ? stop_lookahead
                                 : fmaxf(local_cfg.corridor_lookahead_m, stop_lookahead);
     const float blocked_s = corridor_first_blocked(path, profile, nearest, lookahead, fused_cost_fn, fused_ctx);
     const bool route_blocked = isfinite(blocked_s);
-    /* 检测步长、最近点投影和下个控制周期的运动距离均计入停车预留。 */
     const float blocked_dist = blocked_s - profile->s_m[nearest];
-    const float handoff_margin = 0.06f + 0.04f * speed;
-    if (route_blocked && avoid->mode == NAV_AVOID_PASS_THROUGH && !inside_obstacle && !tracker_blocked &&
-        measured_v >= 0.12f && blocked_dist > stop_lookahead + handoff_margin) {
-        out->action = NAV_AVOID_ACTION_BYPASS;
-        out->mode = NAV_AVOID_PASS_THROUGH;
-        out->first_blocked_s = blocked_s;
-        return;
-    }
-    if (route_blocked && !inside_obstacle &&
-        (avoid->mode == NAV_AVOID_WAIT ||
-         (avoid->mode == NAV_AVOID_PASS_THROUGH && (tracker_blocked || blocked_dist <= stop_lookahead + handoff_margin)))) {
-        avoid->mode = NAV_AVOID_SCAN;
-        avoid->route_replan = true;
-        avoid->scan_timer_s = 0.0f;
-        avoid->replan_cooldown_timer_s = 0.0f;
-        out->action = NAV_AVOID_ACTION_BRAKE;
-        out->mode = NAV_AVOID_SCAN;
-        return;
-    }
+    const float handoff_margin = 0.04f + 0.03f * speed;
+    const float rejoin_start = route_blocked
+                                   ? fminf(local_cfg.max_rejoin_search_m,
+                                           fmaxf(local_cfg.rejoin_lookahead_m, blocked_dist + 0.40f))
+                                   : local_cfg.rejoin_lookahead_m;
+    const float v_ref = profile->v_limit[nearest];
 
-    /* 原路线仍在驱动车辆时，使用其防撞结果。绕行态由实际候选圆弧查停车净空。 */
-    if (tracker_blocked &&
-        (avoid->mode == NAV_AVOID_PASS_THROUGH ||
-         (avoid->mode == NAV_AVOID_WAIT && (last_v > 0.02f || fabsf(measured_v) > 0.04f)))) {
+    if (avoid->mode == NAV_AVOID_PASS_THROUGH) {
+        const bool need_avoid = tracker_blocked ||
+                                (route_blocked && blocked_dist <= stop_lookahead + handoff_margin);
+        if (!need_avoid) {
+            out->action = NAV_AVOID_ACTION_PASS_THROUGH;
+            out->mode = NAV_AVOID_PASS_THROUGH;
+            return;
+        }
+        float rx = pose.x, ry = pose.y;
+        find_rejoin_point(path, profile, nearest, rejoin_start,
+                          local_cfg.max_rejoin_search_m, fused_cost_fn, fused_ctx, &rx, &ry);
+        float dv = 0.0f, dw = 0.0f;
+        /* 高速巡航遇障必须先制动减速，只有已处于安全绕行速度区间才可直接切入圆弧绕障。 */
+        if (!inside_obstacle && speed <= local_cfg.avoid_max_linear_mps + 0.05f &&
+            select_detour_cmd(avoid, pose, rx, ry, v_ref, last_v, last_w, measured_v, dt,
+                              fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw)) {
+            avoid->mode = NAV_AVOID_DETOUR;
+            avoid->wait_timer_s = 0.0f;
+            avoid->clear_timer_s = 0.0f;
+            avoid->stuck_timer_s = 0.0f;
+            avoid->detour_origin_valid = false;
+            out->action = NAV_AVOID_ACTION_DRIVE;
+            out->mode = NAV_AVOID_DETOUR;
+            out->v = dv;
+            out->w = dw;
+            return;
+        }
         avoid->mode = NAV_AVOID_WAIT;
         avoid->wait_timer_s = 0.0f;
         avoid->clear_timer_s = 0.0f;
@@ -662,17 +927,9 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         return;
     }
 
-    if (avoid->mode == NAV_AVOID_PASS_THROUGH) {
-        out->action = NAV_AVOID_ACTION_PASS_THROUGH;
-        out->mode = NAV_AVOID_PASS_THROUGH;
-        return;
-    }
-
     float rx = pose.x, ry = pose.y;
-    find_rejoin_point(path, profile, nearest, local_cfg.rejoin_lookahead_m,
+    find_rejoin_point(path, profile, nearest, rejoin_start,
                       local_cfg.max_rejoin_search_m, fused_cost_fn, fused_ctx, &rx, &ry);
-
-    const float v_ref = profile->v_limit[nearest];
 
     if (avoid->mode == NAV_AVOID_DETOUR) {
         if (!avoid->detour_origin_valid) {
@@ -700,7 +957,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             avoid->clear_timer_s = 0.0f;
         }
 
-        /* 向旁侧拓展通路也计入进展，明显后退或来回绕圈时保留超时重规划。 */
+        /* 向旁侧拓展通路也计入进展，明显后退或来回绕圈时保留超时兜底。 */
         const float dx = pose.x - avoid->detour_origin.x;
         const float dy = pose.y - avoid->detour_origin.y;
         const float c = cosf(avoid->detour_origin.theta);
@@ -721,10 +978,18 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             avoid->mode = NAV_AVOID_WAIT;
             avoid->wait_timer_s = local_cfg.wait_before_replan_s;
             avoid->clear_timer_s = 0.0f;
+            if (avoid->replan_attempts < local_cfg.max_replan_attempts) {
+                avoid->replan_attempts++;
+            }
+            avoid->side_bias = (int8_t)(-avoid->side_bias);
+            avoid->replan_cooldown_timer_s = 0.60f;
         } else {
             float dv = 0.0f, dw = 0.0f;
             if (select_detour_cmd(avoid, pose, rx, ry, v_ref, last_v, last_w, measured_v, dt,
-                                  fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw)) {
+                                  fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw) ||
+                (!inside_obstacle && last_v <= 0.08f && fabsf(measured_v) <= 0.08f &&
+                 select_pivot_cmd(avoid, pose, rx, ry, last_w, dt,
+                                  fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw))) {
                 out->action = NAV_AVOID_ACTION_DRIVE;
                 out->mode = NAV_AVOID_DETOUR;
                 out->v = dv;
@@ -737,10 +1002,13 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         }
     }
 
-    /* NAV_AVOID_WAIT：优先在当前位姿停稳重规划，失败后再考虑沿安全轨迹回退。 */
+    /* NAV_AVOID_WAIT：先制动停稳，若障碍仍挡路则优先启动局部动态绕障，确实走不出去再进入重扫兜底。 */
     out->action = NAV_AVOID_ACTION_BRAKE;
     out->mode = NAV_AVOID_WAIT;
-    if (fabsf(measured_v) > 0.04f) return;
+    if (fabsf(measured_v) > 0.04f) {
+        avoid->wait_timer_s = 0.0f;
+        return;
+    }
     avoid->wait_timer_s += dt;
     avoid->stuck_timer_s += dt;
     if (!route_blocked && !tracker_blocked && !inside_obstacle &&
@@ -759,15 +1027,18 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             out->mode = NAV_AVOID_PASS_THROUGH;
             return;
         }
-    } else if (!tracker_blocked && avoid->wait_timer_s >= 0.15f &&
+    } else if (!inside_obstacle && avoid->wait_timer_s >= 0.15f &&
                avoid->wait_timer_s < local_cfg.wait_before_replan_s &&
                avoid->stuck_timer_s < local_cfg.detour_stuck_timeout_s) {
         float dv = 0.0f, dw = 0.0f;
         if (select_detour_cmd(avoid, pose, rx, ry, v_ref, last_v, last_w, measured_v, dt,
-                              fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw)) {
+                              fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw) ||
+            select_pivot_cmd(avoid, pose, rx, ry, last_w, dt,
+                             fused_cost_fn, fused_ctx, &local_cfg, &dv, &dw)) {
             avoid->mode = NAV_AVOID_DETOUR;
             avoid->wait_timer_s = 0.0f;
             avoid->clear_timer_s = 0.0f;
+            avoid->detour_origin_valid = false;
             out->action = NAV_AVOID_ACTION_DRIVE;
             out->mode = NAV_AVOID_DETOUR;
             out->v = dv;
@@ -781,6 +1052,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
 
     if (avoid->wait_timer_s >= local_cfg.wait_before_replan_s) {
         avoid->mode = NAV_AVOID_SCAN;
+        avoid->route_replan = route_blocked && !inside_obstacle;
         avoid->scan_timer_s = 0.0f;
     }
 

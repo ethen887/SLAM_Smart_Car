@@ -120,16 +120,22 @@ void LiDar_Data_Process(uint32_t snapshot, bool mapping)
         uint64_t block_time;
         bool lidar_ready = false;
         
+        bool dropped_backlog = false;
         taskENTER_CRITICAL();
         uint32_t pending = lidar_written - lidar_read;
-        if (pending > LIDAR_DATA_QUEUE_SIZE) {
-            uint32_t lost = pending - LIDAR_DATA_QUEUE_SIZE;
+        const uint32_t max_backlog = mapping ? LIDAR_DATA_QUEUE_SIZE : 4U;
+        if (pending > max_backlog) {
+            uint32_t lost = pending - max_backlog;
             lidar_read += lost;
-            g_lidar_blocks_overwritten += lost;
+            if (pending > LIDAR_DATA_QUEUE_SIZE) {
+                g_lidar_blocks_overwritten += pending - LIDAR_DATA_QUEUE_SIZE;
+            }
             lidar_tail_len = 0;
+            dropped_backlog = true;
         }
         if ((int32_t)(snapshot - lidar_read) <= 0) {
             taskEXIT_CRITICAL();
+            if (dropped_backlog) App_BuildMap_ResetScanAccum();
             break;
         }
         uint32_t process_index = lidar_read % LIDAR_DATA_QUEUE_SIZE;
@@ -140,6 +146,7 @@ void LiDar_Data_Process(uint32_t snapshot, bool mapping)
         lidar_read++;
         lidar_ready = true;
         taskEXIT_CRITICAL();
+        if (dropped_backlog) App_BuildMap_ResetScanAccum();
 
         if (lidar_ready) {
             // 一下为处理一次DMA中断回调时接收到的数据的逻辑

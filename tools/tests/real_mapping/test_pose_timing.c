@@ -46,6 +46,26 @@ static void test_navigation_motion_samples(void)
     assert(pose_history_motion(history, 5, 5, 310000, 150000, &motion) == ODOM_MOTION_WAIT);
 }
 
+static void test_navigation_pose_extrapolation(void)
+{
+    const TimedPose history[] = {
+        {100000, {.x = 0.00f, .y = 0.00f, .yaw = 3.10f}},
+        {110000, {.x = 0.01f, .y = 0.00f, .yaw = 3.11f}},
+        {120000, {.x = 0.02f, .y = 0.00f, .yaw = 3.12f}},
+    };
+    Stm32PoseDef pose;
+    /* 1.0 m/s 行驶且等待下一个 40 ms DMA 批时，前推 40 ms 应预测到 x=0.06 m，消除 4 cm 锯齿滞后。 */
+    assert(pose_history_predict_at(history, 3, 3, 160000, 500000, 60000, &pose));
+    assert(fabsf(pose.x - 0.06f) < 1e-5f && fabsf(pose.y) < 1e-5f);
+    assert(fabsf(atan2f(sinf(pose.yaw - (-3.1231853f)), cosf(pose.yaw - (-3.1231853f)))) < 1e-3f);
+    /* 超出 max_extrap_us 时钳位到 60 ms，避免里程计断联后无限外推。 */
+    assert(pose_history_predict_at(history, 3, 3, 250000, 500000, 60000, &pose));
+    assert(fabsf(pose.x - 0.08f) < 1e-5f);
+    /* 历史区间内仍走精确插值。 */
+    assert(pose_history_predict_at(history, 3, 3, 115000, 500000, 60000, &pose));
+    assert(fabsf(pose.x - 0.015f) < 1e-5f);
+}
+
 int main(void)
 {
     assert(stream_time_before_end(1000000, 1152, 115200) == 900000);
@@ -78,5 +98,6 @@ int main(void)
     assert(fabsf(pose.x - 5) < 1e-5f);
     test_mapping_waits_for_odom_batch();
     test_navigation_motion_samples();
+    test_navigation_pose_extrapolation();
     puts("pose timing tests passed");
 }

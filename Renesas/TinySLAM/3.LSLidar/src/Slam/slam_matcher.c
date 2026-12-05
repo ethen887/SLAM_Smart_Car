@@ -38,16 +38,16 @@ SlamMatcherConfig SlamMatcher_DefaultFrontendConfig(void)
 SlamMatcherConfig SlamMatcher_DefaultLoopConfig(void)
 {
     SlamMatcherConfig cfg;
-    cfg.linear_search_window_m = 0.96f;
-    cfg.angular_search_window_rad = 0.55f; // 约 ±31.5°
+    cfg.linear_search_window_m = 0.80f;
+    cfg.angular_search_window_rad = 0.35f; // 约 ±20°，防止矩形走廊误匹配导致地图大幅翻转
     cfg.angular_step_rad = 0.025f;
-    cfg.translation_prior_weight = 0.01f;
-    cfg.rotation_prior_weight = 0.01f;
+    cfg.translation_prior_weight = 0.02f;
+    cfg.rotation_prior_weight = 0.02f;
     cfg.gn_max_iterations = 8;
-    cfg.min_score = 0.68f;
-    cfg.min_hit_ratio = 0.65f;
-    cfg.min_eigenvalue = 35.0f;
-    cfg.min_eigen_ratio = 0.10f;
+    cfg.min_score = 0.72f;
+    cfg.min_hit_ratio = 0.72f;
+    cfg.min_eigenvalue = 45.0f;
+    cfg.min_eigen_ratio = 0.14f;
     return cfg;
 }
 
@@ -299,6 +299,12 @@ static Pose search_csm(const SlamMatcherGrid *grid, const SlamScan *scan,
             best_obj = best_raw;
             best_pose = init;
             best_pose.theta = theta;
+            /* 低于有效得分门限过多的分支即使搜到也会被判无效，预先抬高剪枝下界，
+             * 避免低分失配帧穷搜阻塞 50 Hz 导航主线程 200+ ms 引发雷达过期死锁。 */
+            const float prune_floor = fmaxf(0.0f, cfg->min_score - 0.06f);
+            if (best_obj < prune_floor) {
+                best_obj = prune_floor;
+            }
         }
 
         for (int by = -lin_cells; by <= lin_cells; by += step) {
@@ -449,6 +455,17 @@ static void evaluate_bilinear_score(const SlamMatcherGrid *grid, const SlamScan 
     }
     *out_score = (n > 0) ? (score_sum / (float)n) : 0.0f;
     *out_hit_ratio = (n > 0) ? ((float)hit_good / (float)n) : 0.0f;
+}
+
+void SlamMatcher_EvaluateScore(const SlamMatcherGrid *grid, const SlamScan *scan,
+                               Pose pose, float *out_score, float *out_hit_ratio)
+{
+    float score = 0.0f, hit_ratio = 0.0f;
+    if (grid && grid->fine && scan && scan->hit_count > 0U && Slam_PoseFinite(pose)) {
+        evaluate_bilinear_score(grid, scan, pose, &score, &hit_ratio);
+    }
+    if (out_score) *out_score = score;
+    if (out_hit_ratio) *out_hit_ratio = hit_ratio;
 }
 
 /**

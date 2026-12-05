@@ -18,14 +18,13 @@
 #include <string.h>
 #include <stdio.h>
 
-/** @brief 低优先级 SLAM 后端任务栈与控制块（静态分配，不占用 FreeRTOS 动态堆）。 */
+/** @brief 低优先级 SLAM 后端闭环任务栈与控制块。 */
 static StaticTask_t slam_backend_tcb;
-static StackType_t slam_backend_stack[1024];
+static StackType_t slam_backend_stack[2048];
 static TaskHandle_t slam_backend_handle;
 
 /**
  * @brief 低优先级 FreeRTOS 后台任务：按需执行回环检测、2D 位姿图优化与 Back Map 重绘。
- * @note 优先级为 tskIDLE_PRIORITY，绝不阻塞前台 20 ms 串口接收与底盘控制主循环。
  */
 static void slam_backend_task(void *pvParameters)
 {
@@ -114,10 +113,19 @@ void new_thread0_entry(void *pvParameters)
         uint32_t k230_snapshot = k230_data_snapshot();
         taskEXIT_CRITICAL();
 
-        // 底层解析：建图态执行 SLAM 建图与关键帧产出，导航/视觉态冻结地图仅持续修正位姿
+        // 底层解析：
+        // - NAV_IDLE：建图态，执行完整 SLAM 建图与关键帧产出；
+        // - NAV_RUNNING：导航实时更新态，仅在高置信平稳帧更新主地图中的新旧障碍；
+        // - 其余待机/预览/准备/恢复/视觉态：严格冻结地图（防止弯腰拔 USB 线把人手/腿写进主地图）。
         Stm32_Data_Process(stm32_snapshot);
         bool mapping = (g_navigation_state == NAV_IDLE);
-        App_BuildMap_SetLocalizationMode(!mapping);
+        if (mapping) {
+            App_BuildMap_SetLocalizationMode(false);
+        } else if (g_navigation_state == NAV_RUNNING) {
+            App_BuildMap_SetNavLiveUpdateMode(true);
+        } else {
+            App_BuildMap_SetLocalizationMode(true);
+        }
         LiDar_Data_Process(lidar_snapshot, mapping);
         K230_Data_Process(k230_snapshot);
 

@@ -4,6 +4,7 @@
  */
 #include "map_core.h"
 #include <math.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -125,10 +126,179 @@ int map_update(Map *map, Pose pose, const Ray *rays, int count, uint32_t frame)
             cell->log_odds += (map->marks[i] == 2U) ? cfg.occupied_delta : cfg.free_delta;
             if (cell->log_odds < cfg.min_log) cell->log_odds = cfg.min_log;
             if (cell->log_odds > cfg.max_log) cell->log_odds = cfg.max_log;
-            cell->observed = 1U;
             cell->last_frame = frame;
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            cell->observed = 1U;
         }
     }
+    return 0;
+}
+
+void map_nav_update_default_config(MapNavUpdateConfig *out)
+{
+    if (!out) return;
+    *out = (MapNavUpdateConfig){
+        .min_range_m = 0.14f,
+        .max_range_m = 4.50f,
+        .clear_margin_m = 0.06f,
+        .free_delta = -0.70f,
+        .hit_delta = 0.95f,
+        .first_hit_log_odds = -0.25f,
+        .min_log = -2.0f,
+        .max_log = 3.0f,
+        .occupied_threshold = 1.5f
+    };
+}
+
+int map_update_nav(Map *map, Pose pose, const Ray *rays, int count, uint32_t frame,
+                   const MapNavUpdateConfig *cfg,
+                   uint32_t *out_occupied_added, uint32_t *out_occupied_cleared)
+{
+    if (out_occupied_added) *out_occupied_added = 0U;
+    if (out_occupied_cleared) *out_occupied_cleared = 0U;
+    if (!map || !map->cells || !map->marks || count < 0 || (!rays && count) ||
+        !isfinite(pose.x) || !isfinite(pose.y) || !isfinite(pose.theta)) {
+        return -1;
+    }
+
+    MapNavUpdateConfig nav_cfg;
+    if (cfg) {
+        nav_cfg = *cfg;
+    } else {
+        map_nav_update_default_config(&nav_cfg);
+    }
+    if (!isfinite(nav_cfg.min_range_m) || nav_cfg.min_range_m < 0.0f ||
+        !isfinite(nav_cfg.max_range_m) || nav_cfg.max_range_m <= nav_cfg.min_range_m ||
+        !isfinite(nav_cfg.clear_margin_m) || nav_cfg.clear_margin_m < 0.0f ||
+        !isfinite(nav_cfg.free_delta) || nav_cfg.free_delta >= 0.0f ||
+        !isfinite(nav_cfg.hit_delta) || nav_cfg.hit_delta <= 0.0f ||
+        !isfinite(nav_cfg.first_hit_log_odds) ||
+        !isfinite(nav_cfg.min_log) || !isfinite(nav_cfg.max_log) || nav_cfg.min_log > nav_cfg.max_log ||
+        !isfinite(nav_cfg.occupied_threshold)) {
+        return -1;
+    }
+
+    const MapConfig mcfg = map->c;
+    const float inv_res = 1.0f / mcfg.resolution;
+    memset(map->marks, 0, (size_t)mcfg.width * (size_t)mcfg.height);
+    int min_x = mcfg.width, min_y = mcfg.height, max_x = -1, max_y = -1;
+
+    for (int i = 0; i < count; ++i) {
+        const Ray ray = rays[i];
+        if (!isfinite(ray.angle) || !isfinite(ray.distance) || ray.distance < nav_cfg.min_range_m) continue;
+
+        const float angle = pose.theta + ray.angle;
+        const float ca = cosf(angle);
+        const float sa = sinf(angle);
+
+        /* 1. 射线清除：命中点前预留 clear_margin_m，避免斜射擦坏真实墙面边角。 */
+        float clear_dist = ray.hit ? (ray.distance - nav_cfg.clear_margin_m) : ray.distance;
+        if (clear_dist > nav_cfg.max_range_m) clear_dist = nav_cfg.max_range_m;
+        if (clear_dist > nav_cfg.min_range_m) {
+            float x0 = (pose.x + nav_cfg.min_range_m * ca - mcfg.origin_x) * inv_res;
+            float y0 = (pose.y + nav_cfg.min_range_m * sa - mcfg.origin_y) * inv_res;
+            float x1 = (pose.x + clear_dist * ca - mcfg.origin_x) * inv_res;
+            float y1 = (pose.y + clear_dist * sa - mcfg.origin_y) * inv_res;
+            if (clip_segment(&x0, &y0, &x1, &y1, (float)mcfg.width, (float)mcfg.height)) {
+                x0 = fmaxf(0.0f, fminf(x0, (float)mcfg.width - 0.0001f));
+                y0 = fmaxf(0.0f, fminf(y0, (float)mcfg.height - 0.0001f));
+                x1 = fmaxf(0.0f, fminf(x1, (float)mcfg.width - 0.0001f));
+                y1 = fmaxf(0.0f, fminf(y1, (float)mcfg.height - 0.0001f));
+
+                int x = (int)floorf(x0), y = (int)floorf(y0);
+                int ex = (int)floorf(x1), ey = (int)floorf(y1);
+                if (x < min_x) min_x = x;
+                if (ex < min_x) min_x = ex;
+                if (x > max_x) max_x = x;
+                if (ex > max_x) max_x = ex;
+                if (y < min_y) min_y = y;
+                if (ey < min_y) min_y = ey;
+                if (y > max_y) max_y = y;
+                if (ey > max_y) max_y = ey;
+
+                /* Amanatides-Woo 浮点精确 DDA 射线遍历：保留起终点亚栅格偏移，避免浅角射线提前跳行遗漏清障。 */
+                const float rdx = x1 - x0;
+                const float rdy = y1 - y0;
+                const int sx = (ex > x) ? 1 : ((ex < x) ? -1 : 0);
+                const int sy = (ey > y) ? 1 : ((ey < y) ? -1 : 0);
+                const float t_delta_x = (sx != 0 && fabsf(rdx) > 1e-6f) ? fabsf(1.0f / rdx) : INFINITY;
+                const float t_delta_y = (sy != 0 && fabsf(rdy) > 1e-6f) ? fabsf(1.0f / rdy) : INFINITY;
+                const float next_bx = (sx > 0) ? (float)(x + 1) : (float)x;
+                const float next_by = (sy > 0) ? (float)(y + 1) : (float)y;
+                float t_max_x = (sx != 0 && fabsf(rdx) > 1e-6f) ? fabsf((next_bx - x0) / rdx) : INFINITY;
+                float t_max_y = (sy != 0 && fabsf(rdy) > 1e-6f) ? fabsf((next_by - y0) / rdy) : INFINITY;
+                for (;;) {
+                    const int index = y * mcfg.width + x;
+                    if (map->marks[index] < 1U) map->marks[index] = 1U;
+                    const bool can_x = (x != ex);
+                    const bool can_y = (y != ey);
+                    if (!can_x && !can_y) break;
+                    if (can_x && (!can_y || t_max_x < t_max_y)) {
+                        x += sx;
+                        t_max_x += t_delta_x;
+                    } else {
+                        y += sy;
+                        t_max_y += t_delta_y;
+                    }
+                }
+            }
+        }
+
+        /* 2. 障碍命中：同帧内命中优先覆盖空闲。 */
+        if (ray.hit != 0 && ray.distance <= nav_cfg.max_range_m) {
+            const float hx_f = (pose.x + ray.distance * ca - mcfg.origin_x) * inv_res;
+            const float hy_f = (pose.y + ray.distance * sa - mcfg.origin_y) * inv_res;
+            if (hx_f >= 0.0f && hx_f < (float)mcfg.width && hy_f >= 0.0f && hy_f < (float)mcfg.height) {
+                const int hx = (int)floorf(hx_f);
+                const int hy = (int)floorf(hy_f);
+                if (hx < min_x) min_x = hx;
+                if (hx > max_x) max_x = hx;
+                if (hy < min_y) min_y = hy;
+                if (hy > max_y) max_y = hy;
+                map->marks[hy * mcfg.width + hx] = 2U;
+            }
+        }
+    }
+
+    uint32_t added = 0U, cleared = 0U;
+    for (int y = min_y; y <= max_y; ++y) {
+        for (int x = min_x; x <= max_x; ++x) {
+            const int i = y * mcfg.width + x;
+            const uint8_t mark = map->marks[i];
+            if (!mark) continue;
+
+            Cell *cell = &map->cells[i];
+            const bool was_occ = cell->observed && isfinite(cell->log_odds) &&
+                                 cell->log_odds >= nav_cfg.occupied_threshold;
+            if (mark == 2U) {
+                if (!cell->observed || !isfinite(cell->log_odds) || cell->log_odds < nav_cfg.first_hit_log_odds) {
+                    cell->log_odds = nav_cfg.first_hit_log_odds;
+                } else {
+                    const float prev = cell->log_odds;
+                    const float cap = fmaxf(prev, nav_cfg.max_log);
+                    cell->log_odds = fminf(cap, prev + nav_cfg.hit_delta);
+                }
+            } else {
+                if (!cell->observed || !isfinite(cell->log_odds)) {
+                    cell->log_odds = nav_cfg.free_delta;
+                } else {
+                    if (cell->log_odds > nav_cfg.max_log) cell->log_odds = nav_cfg.max_log;
+                    cell->log_odds += nav_cfg.free_delta;
+                }
+                if (cell->log_odds < nav_cfg.min_log) cell->log_odds = nav_cfg.min_log;
+            }
+            cell->last_frame = frame;
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            cell->observed = 1U;
+
+            const bool now_occ = cell->log_odds >= nav_cfg.occupied_threshold;
+            if (!was_occ && now_occ) ++added;
+            else if (was_occ && !now_occ) ++cleared;
+        }
+    }
+
+    if (out_occupied_added) *out_occupied_added = added;
+    if (out_occupied_cleared) *out_occupied_cleared = cleared;
     return 0;
 }
 

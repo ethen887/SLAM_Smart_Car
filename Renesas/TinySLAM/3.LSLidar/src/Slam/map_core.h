@@ -76,6 +76,38 @@ void map_reset(Map *map);
  */
 int map_update(Map *map, Pose pose, const Ray *rays, int count, uint32_t frame);
 
+/** @brief 导航期实时地图更新参数（兼顾快速擦除搬走障碍、2 帧确认新障碍与抗单点噪点）。 */
+typedef struct {
+    float min_range_m;         /**< 忽略近身反射的最小有效距离（m）。 */
+    float max_range_m;         /**< 写入与清障的最大有效距离（m）。 */
+    float clear_margin_m;      /**< 命中点前保留不擦除的余量（m），防止斜射擦坏墙面。 */
+    float free_delta;          /**< 空闲射线穿过的 Log-Odds 减分（负值）。 */
+    float hit_delta;           /**< 连续命中的 Log-Odds 加分（正值）。 */
+    float first_hit_log_odds;  /**< 空闲/未知格首次命中拉升到的初始值（应低于占据阈值防飞点）。 */
+    float min_log;             /**< 导航期 Log-Odds 下限。 */
+    float max_log;             /**< 导航期 Log-Odds 上限。 */
+    float occupied_threshold;  /**< 判定占据与空闲状态翻转的阈值。 */
+} MapNavUpdateConfig;
+
+/** @brief 填充导航期实时地图更新的默认参数。 */
+void map_nav_update_default_config(MapNavUpdateConfig *out);
+
+/**
+ * @brief 导航期用匹配成功的 360° 扫描实时更新主地图（永久清除搬走的旧障碍、写入新障碍）。
+ * @param[in,out] map 已初始化的地图对象。
+ * @param[in] pose 经前端扫描匹配确认的地图位姿。
+ * @param[in] rays 相对雷达参考点的射线数组。
+ * @param[in] count 射线数量。
+ * @param[in] frame 当前帧号。
+ * @param[in] cfg 导航更新参数；传 NULL 时使用默认参数。
+ * @param[out] out_occupied_added 可选输出：本帧新翻转为占据的栅格数。
+ * @param[out] out_occupied_cleared 可选输出：本帧从占据翻转为非占据的栅格数。
+ * @return 0 表示成功；-1 表示参数无效。
+ */
+int map_update_nav(Map *map, Pose pose, const Ray *rays, int count, uint32_t frame,
+                   const MapNavUpdateConfig *cfg,
+                   uint32_t *out_occupied_added, uint32_t *out_occupied_cleared);
+
 /**
  * @brief 复制整张地图栅格数据到输出缓冲。
  * @param[in] map 已初始化的地图对象。

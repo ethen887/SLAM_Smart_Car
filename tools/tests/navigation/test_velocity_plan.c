@@ -223,12 +223,15 @@ static void test_tracker_50hz_and_obstacle_stop(void)
     // 全速时必须检查小于停车距离的检查范围，防止盲区越界。
     tracker.last_v = NAV_CHASSIS_MAX_LINEAR_MPS;
     target = 22U;
-    obs.bx = robot.x + 1.75f;
+    const float full_stop = NAV_CHASSIS_MAX_LINEAR_MPS * NAV_CHASSIS_MAX_LINEAR_MPS /
+                                (2.0f * NAV_BRAKE_DECEL_MPS2) +
+                            NAV_BRAKE_REACTION_S * NAV_CHASSIS_MAX_LINEAR_MPS + NAV_BRAKE_MARGIN_M;
+    obs.bx = robot.x + full_stop + obs.radius - 0.04f;
     NavTracker_Step(&tracker, &straight, &prof, robot, tracker.last_v, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &stop_out);
     assert(stop_out.status == NAV_TRACK_BLOCKED && stop_out.v == 0.0f);
 
-    tcfg.max_collision_check_m = 1.50f;
+    tcfg.max_collision_check_m = full_stop - 0.10f;
     target = 22U;
     NavTracker_Step(&tracker, &straight, &prof, robot, NAV_CHASSIS_MAX_LINEAR_MPS, 0.02f, &target,
                     check_test_obstacle, NULL, &tcfg, &stop_out);
@@ -245,7 +248,9 @@ static void test_tracker_50hz_and_obstacle_stop(void)
 
     tracker.last_v = 0.65f;
     target = 22U;
-    obs.bx = 1.92f;
+    const float mid_stop = 0.65f * 0.65f / (2.0f * NAV_BRAKE_DECEL_MPS2) +
+                           NAV_BRAKE_REACTION_S * 0.65f + NAV_BRAKE_MARGIN_M;
+    obs.bx = robot.x + mid_stop + obs.radius + 0.12f;
     NavTrackOutput slow_out;
     NavTracker_Step(&tracker, &straight, &prof, robot, 0.65f, 0.02f, &target,
                     check_test_obstacle, &obs, &tcfg, &slow_out);
@@ -301,10 +306,90 @@ static void test_side_wall_during_curve_exit(void)
 
     tracker = initial;
     target = 22U;
-    wall_y = -0.10f;
+    wall_y = 0.02f;
     NavTracker_Step(&tracker, &path, &profile, pose, initial.last_v, 0.02f, &target,
                     check_side_wall, &wall_y, NULL, &stopping);
     assert(stopping.status == NAV_TRACK_BLOCKED && stopping.v == 0.0f && stopping.w == 0.0f);
+}
+
+static NavTrackClearance check_corner_outer_wall(float x0, float y0, float x1, float y1, void *ctx)
+{
+    (void)y0;
+    (void)y1;
+    const float wall_x = *(const float *)ctx;
+    return (x0 >= wall_x || x1 >= wall_x) ? NAV_TRACK_HIT_OBSTACLE : NAV_TRACK_CLEAR;
+}
+
+static void test_high_speed_corner_entry_no_false_brake(void)
+{
+    /* 1.05 m/s 直道进入 90° 左弯，弯外墙距路径中心仅 12 cm（x=2.12）：
+     * 旧版等曲率直线外推会提前捅穿弯道外墙误急刹；新版沿路径走廊检查应全程丝滑过弯零急刹。 */
+    NavPath path = make_l_turn_path();
+    static NavPathPoint scratch[NAV_PATH_MAX_POINTS];
+    assert(NavPathSmoother_Smooth(&path, NULL, NULL, scratch, NAV_PATH_MAX_POINTS));
+    NavVelocityProfile prof;
+    assert(NavVelocityProfile_Build(&path, NULL, NULL, &prof));
+
+    NavTracker tracker;
+    NavTrackerConfig tcfg;
+    NavTracker_DefaultConfig(&tcfg);
+    NavTracker_Reset(&tracker);
+    Pose robot = {0.0f, 0.0f, 0.0f};
+    unsigned target = 0U;
+    float outer_wall_x = 2.12f;
+    float peak_v = 0.0f;
+    bool reached = false;
+    for (int step = 0; step < 800; ++step) {
+        NavTrackOutput out;
+        NavTracker_Step(&tracker, &path, &prof, robot, tracker.last_v, 0.02f, &target,
+                        check_corner_outer_wall, &outer_wall_x, &tcfg, &out);
+        if (out.status == NAV_TRACK_GOAL_REACHED) {
+            reached = true;
+            break;
+        }
+        assert(out.status == NAV_TRACK_DRIVE && out.v > 0.0f);
+        peak_v = fmaxf(peak_v, out.v);
+        robot.theta = atan2f(sinf(robot.theta + out.w * 0.02f), cosf(robot.theta + out.w * 0.02f));
+        robot.x += out.v * cosf(robot.theta) * 0.02f;
+        robot.y += out.v * sinf(robot.theta) * 0.02f;
+        assert(robot.x < outer_wall_x);
+    }
+    assert(reached && peak_v >= 1.00f);
+}
+
+static NavTrackClearance check_narrow_corridor_walls(float x0, float y0, float x1, float y1, void *ctx)
+{
+    (void)x0;
+    (void)x1;
+    const float half_w = *(const float *)ctx;
+    return (fabsf(y0) >= half_w || fabsf(y1) >= half_w) ? NAV_TRACK_HIT_OBSTACLE : NAV_TRACK_CLEAR;
+}
+
+static void test_narrow_corridor_steering_no_false_brake(void)
+{
+    /* 1.05 m/s 窄走廊偏离中心 8 cm 纠偏，两侧有效墙距仅 20 cm：旧版 1.71 m 等曲率圆弧会直接扫侧墙急刹，
+     * 新版短距车身圆弧 + 路径走廊检查应丝滑纠偏回中零急刹。 */
+    const NavPath path = make_straight_path(4.0f, 100);
+    NavVelocityProfile profile;
+    assert(NavVelocityProfile_Build(&path, NULL, NULL, &profile));
+    NavTracker tracker = {.last_v = NAV_CHASSIS_MAX_LINEAR_MPS, .last_w = 0.0f};
+    NavTrackerConfig cfg;
+    NavTracker_DefaultConfig(&cfg);
+    Pose pose = {0.50f, 0.08f, 0.0f};
+    unsigned target = 12U;
+    float half_w = 0.20f;
+    for (int step = 0; step < 80; ++step) {
+        NavTrackOutput out;
+        NavTracker_Step(&tracker, &path, &profile, pose, tracker.last_v, 0.02f, &target,
+                        check_narrow_corridor_walls, &half_w, &cfg, &out);
+        if (out.status == NAV_TRACK_GOAL_REACHED) break;
+        assert(out.status == NAV_TRACK_DRIVE && out.v >= 0.85f);
+        pose.theta += out.w * 0.02f;
+        pose.x += out.v * cosf(pose.theta) * 0.02f;
+        pose.y += out.v * sinf(pose.theta) * 0.02f;
+        assert(fabsf(pose.y) < half_w);
+    }
+    assert(fabsf(pose.y) < 0.03f);
 }
 
 static void test_high_speed_cross_track_correction(void)
@@ -399,6 +484,8 @@ int main(void)
     test_clearance_cap_on_curved_passage();
     test_tracker_50hz_and_obstacle_stop();
     test_side_wall_during_curve_exit();
+    test_high_speed_corner_entry_no_false_brake();
+    test_narrow_corridor_steering_no_false_brake();
     test_high_speed_cross_track_correction();
     test_tracker_rotate_exit_near_wall();
     test_tracker_forward_goal_approach();

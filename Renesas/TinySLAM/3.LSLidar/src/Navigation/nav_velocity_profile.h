@@ -11,14 +11,15 @@
 #define NAV_CHASSIS_MAX_LINEAR_MPS 1.05f
 #define NAV_CHASSIS_MAX_ANGULAR_RPS 4.50f
 #define NAV_DEFAULT_CRUISE_LINEAR_MPS NAV_CHASSIS_MAX_LINEAR_MPS /**< 开阔直道的自动导航巡航上限。 */
+#define NAV_DEFAULT_ANGULAR_RPS 2.20f /**< 自动导航转向角速度上限（匹配 10 Hz N10 雷达匹配窗口，防急旋甩丢 SLAM）。 */
 #define NAV_DEFAULT_PASSAGE_LINEAR_MPS 0.18f /**< 可通行路段及局部绕行的低速起步参考。 */
 #define NAV_DEFAULT_ACCEL_MPS2 1.90f /**< 常规导航加速度上限。 */
-#define NAV_DEFAULT_DECEL_MPS2 0.55f /**< 路径速度曲线采用的减速度。 */
-#define NAV_DEFAULT_LATERAL_ACCEL_MPS2 0.45f /**< 常规过弯的向心加速度上限。 */
-#define NAV_BRAKE_DECEL_MPS2 0.40f  /**< 实车标定前，估算停车距离采用的减速度。 */
-#define NAV_BRAKE_REACTION_S 0.22f  /**< 感知与驱动延迟的预留时间。 */
+#define NAV_DEFAULT_DECEL_MPS2 1.30f /**< 路径速度曲线采用的减速度（匹配 1.05 m/s 竞速底盘）。 */
+#define NAV_DEFAULT_LATERAL_ACCEL_MPS2 0.85f /**< 竞速过弯向心加速度上限，高速顺滑转向同时防打滑甩丢定位。 */
+#define NAV_BRAKE_DECEL_MPS2 1.00f  /**< 估算停车距离采用的保守减速度（低于 MG513 主动短接制动能力）。 */
+#define NAV_BRAKE_REACTION_S 0.14f  /**< 感知与驱动延迟的预留时间。 */
 #define NAV_BRAKE_MARGIN_M 0.10f    /**< 停稳后车体足迹与障碍之间的距离预留。 */
-#define NAV_BRAKE_LOOKAHEAD_M 2.05f /**< 覆盖高速制动距离与预减速区间的检查范围。 */
+#define NAV_BRAKE_LOOKAHEAD_M 1.50f /**< 覆盖全速制动距离（约 0.80 m）与预减速区间的检查范围。 */
 #include "nav_path.h"
 #include <stdbool.h>
 #include <stdint.h>
