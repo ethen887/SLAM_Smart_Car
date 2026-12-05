@@ -24,9 +24,9 @@ void NavUsb_Reset(void);
 /** @brief 在剩余字节预算内解析下一条命令，未收到完整命令则返回 false。 */
 bool NavUsb_ReadCommand(NavUsbCommand *command, unsigned *budget);
 
-/** @brief 保持原有 16 字节状态帧，包含最近命令、状态、错误和路径进度。 */
-void NavUsb_SendStatus(uint8_t command, uint8_t sequence, uint8_t state, uint8_t error,
-                       unsigned count, unsigned target);
+/** @brief 发送 16 字节状态帧，成功入队时返回 true。 */
+bool NavUsb_SendStatus(uint8_t command, uint8_t sequence, uint8_t state, uint8_t error,
+                      unsigned count, unsigned target);
 
 /** @brief 将整条路径作为一帧入队，内部坐标为小端 float，发送失败可重试。 */
 bool NavUsb_SendPath(uint8_t sequence, const NavPath *path);

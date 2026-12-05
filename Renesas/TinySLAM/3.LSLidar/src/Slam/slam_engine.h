@@ -17,7 +17,8 @@
 typedef enum {
     SLAM_MODE_MAPPING = 0,      /**< 建图模式：前端匹配 + 写地图 + 关键帧 + 回环重绘。 */
     SLAM_MODE_LOCALIZATION = 1, /**< 纯定位模式：冻结地图不改写，仅用激光匹配持续更新 map_T_odom。 */
-    SLAM_MODE_NAV_UPDATE = 2    /**< 导航更新模式：冻结定位似然场稳住坐标系，同时实时射线擦旧写新更新主地图。 */
+    SLAM_MODE_NAV_UPDATE = 2,   /**< 导航更新模式：冻结定位似然场稳住坐标系，同时实时射线擦旧写新更新主地图。 */
+    SLAM_MODE_NAV_RECOVERY = 3  /**< 自动导航停车恢复，冻结地图并允许分区重定位。 */
 } SlamMode;
 
 /** @brief 连续失配达到此帧数时，导航须停车等待重新定位。 */
@@ -121,6 +122,11 @@ typedef struct {
     volatile bool backend_ready_to_commit; /**< Back Map 重绘完成、等待前台提交交换标志。 */
     bool front_grid_stale;         /**< 导航实时更新改动了 front_map，切回建图时需重建定位似然场。 */
     uint16_t nav_lost_frames;      /**< 连续匹配回退计数，超限时自动扩窗重定位防止永久丢定位。 */
+    bool nav_has_relocation_candidate;
+    Pose nav_relocation_transform;
+    uint16_t nav_recovery_slot;
+    Pose nav_recovery_best_pose;
+    float nav_recovery_best_score, nav_recovery_alternate_score;
     uint16_t pending_count;        /**< 后台运行期间暂存的增量扫描数量。 */
     SlamStats stats;               /**< 运行统计。 */
 } SlamEngine;

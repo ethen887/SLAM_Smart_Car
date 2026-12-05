@@ -68,13 +68,13 @@ bool NavUsb_ReadCommand(NavUsbCommand *command, unsigned *budget)
     }
 }
 
-void NavUsb_SendStatus(uint8_t command, uint8_t sequence, uint8_t state, uint8_t error,
-                       unsigned count, unsigned target)
+bool NavUsb_SendStatus(uint8_t command, uint8_t sequence, uint8_t state, uint8_t error,
+                      unsigned count, unsigned target)
 {
     uint8_t frame[16] = {0xa5, 0x5a, 10, 0, 'N', 1, command, sequence, state, error};
     put_u16(frame + 10, count);
     put_u16(frame + 12, target);
-    send_frame(frame, sizeof(frame));
+    return send_frame(frame, sizeof(frame));
 }
 
 bool NavUsb_SendPath(uint8_t sequence, const NavPath *path)

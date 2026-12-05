@@ -54,6 +54,22 @@ class RealStreamTest(unittest.TestCase):
 
     def test_crc_standard_vector(self):
         self.assertEqual(crc16(b'123456789'), 0x4b37)
+
+    def test_diagnostic_log_records_repeated_navigation_status(self):
+        frame = ('navigation', 7, 0, 7, 15, 20, 4)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'slam.csv'
+            log = SlamDiagnosticLog(path)
+            try:
+                with patch('real_mapping.time.time_ns', side_effect=(1, 500_000_001, 1_000_000_001)):
+                    for _ in range(3):
+                        log.record(frame)
+            finally:
+                log.close()
+            with path.open(encoding='utf-8', newline='') as stream:
+                rows = list(csv.DictReader(stream))
+        self.assertEqual([row['pc_receive_unix_ns'] for row in rows], ['1', '1000000001'])
+        self.assertEqual([row['navigation_error'] for row in rows], ['15', '15'])
         self.assertEqual(crc16(b''), 0xffff)
 
     def test_reader_keeps_latest_map_and_heartbeat_without_gui_tick(self):

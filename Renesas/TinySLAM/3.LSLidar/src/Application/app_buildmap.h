@@ -111,6 +111,8 @@ bool App_BuildMap_GetRobotPose(Pose *pose);
 
 /** @brief 导航位姿可信；若 confirmed_after_us 非零，另要求该时刻后的激光匹配已被采纳。 */
 bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us);
+bool App_BuildMap_NavigationFixRecent(uint64_t now_us, uint64_t max_age_us);
+void App_BuildMap_SetNavRecoveryMode(void);
 
 /**
  * @brief 雷达点包完成坐标转换并匹配后的只读观察回调原型（供局部动态避障复用点云）。

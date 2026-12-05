@@ -311,6 +311,35 @@ static void test_board_slam_adapter(void)
     assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
 
     App_BuildMap_ResetScanAccum();
+    App_BuildMap_SetLocalizationMode(true);
+    const uint32_t before_wide_fix = g_slam_pose_revision;
+    bool saw_unreliable = false, saw_uncommitted_candidate = false;
+    for (int k = 0; k < 22 && g_slam_pose_revision == before_wide_fix; ++k) {
+        feed_n10_turn(0.48f, -1.0f, 0.91f, -0.80f, -0.92f, 0.06f);
+        if (!App_BuildMap_NavigationPoseReliable(gpt_get_timestamp_us(), 0U)) {
+            saw_unreliable = true;
+            if (g_slam_last_score >= 0.76f) saw_uncommitted_candidate = true;
+        }
+    }
+    assert(saw_unreliable && saw_uncommitted_candidate && g_slam_pose_revision == before_wide_fix + 1U);
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x - 1.68f, est.y) < 0.08f && fabsf(est.theta - 0.91f) < 0.08f);
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
+
+    /* 导航停车后按区搜索旧窗口之外的位置和航向，确认后才改变地图到里程计的变换。 */
+    App_BuildMap_ResetScanAccum();
+    App_BuildMap_SetNavRecoveryMode();
+    const uint32_t before_sweep = g_slam_pose_revision;
+    for (int k = 0; k < 110 && g_slam_pose_revision == before_sweep; ++k) {
+        App_BuildMap_SetNavRecoveryMode();
+        feed_n10_turn(-1.45f, -1.0f, -0.48f, -0.80f, -0.92f, 0.06f);
+        if (k == 20) assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    }
+    assert(g_slam_pose_revision == before_sweep + 1U);
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta + 0.48f) < 0.07f);
+    assert(App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
 }
 
 int main(void)

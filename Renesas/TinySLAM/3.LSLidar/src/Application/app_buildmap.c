@@ -432,6 +432,11 @@ void App_BuildMap_SetNavLiveUpdateMode(bool enabled)
                  enabled ? SLAM_MODE_NAV_UPDATE : SLAM_MODE_MAPPING);
 }
 
+void App_BuildMap_SetNavRecoveryMode(void)
+{
+    if (map_ready) Slam_SetMode(&s_sdram_pool->engine, SLAM_MODE_NAV_RECOVERY);
+}
+
 void App_BuildMap_ResetScanAccum(void)
 {
     if (!map_ready) return;
@@ -492,6 +497,12 @@ bool App_BuildMap_GetRobotPose(Pose *pose)
     }
     *pose = odom_pose;
     return true;
+}
+
+bool App_BuildMap_NavigationFixRecent(uint64_t now_us, uint64_t max_age_us)
+{
+    return map_ready && last_accepted_fix_us != 0U && now_us >= last_accepted_fix_us &&
+           now_us - last_accepted_fix_us <= max_age_us;
 }
 
 bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us)

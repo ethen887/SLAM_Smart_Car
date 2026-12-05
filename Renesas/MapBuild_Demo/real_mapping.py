@@ -116,7 +116,8 @@ NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效地图位
               '等待通信恢复', '起终点或路径受到障碍物阻挡', '小车已偏离预览起点',
               '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败',
               '底盘里程计缺失或超时（150 ms）', '等待足够的里程计样本估算速度', '制动中，等待车身停稳',
-              '等待新的雷达观测', '定位未确认，等待激光匹配')
+              '等待新的雷达观测', '定位未确认，正在自主重定位', '低位移持续转向，停车重规划',
+              '激光短时失配，沿已确认路段限速通过')
 
 
 class StreamParser:
@@ -171,7 +172,7 @@ class StreamParser:
                     result.append(('path', frame[6], points))
                 del self.buf[:total]; continue
             if length == 10:
-                if frame[4:6] != b'N\x01' or frame[8] >= len(NAV_STATES) or frame[9] >= len(NAV_ERRORS):
+                if frame[4:6] != b'N\x01':
                     self.bad += 1; del self.buf[:total]; continue
                 result.append(('navigation', *struct.unpack_from('<BBBBHH', frame, 6)))
                 del self.buf[:total]; continue
@@ -217,6 +218,7 @@ class SlamDiagnosticLog:
         self.writer = csv.DictWriter(self.stream, self.fields)
         self.previous_occupied = None
         self.previous_navigation = None
+        self.previous_navigation_ns = 0
         try:
             self.writer.writeheader()
         except OSError:
@@ -224,6 +226,7 @@ class SlamDiagnosticLog:
             raise
 
     def record(self, frame):
+        received_ns = time.time_ns()
         if frame[0] == 'slam_diagnostic':
             (_, event, flags, event_id, board_us, scan_id, revision, snapshot_id,
              before_x, before_y, before_yaw, after_x, after_y, after_yaw, score, hit_ratio) = frame
@@ -249,14 +252,15 @@ class SlamDiagnosticLog:
         elif frame[0] == 'navigation':
             _, _, _, state, error, count, target = frame
             status = (state, error)
-            if status == self.previous_navigation:
+            if status == self.previous_navigation and received_ns - self.previous_navigation_ns < 1_000_000_000:
                 return
             row = dict(event='navigation', navigation_state=state, navigation_error=error,
                        navigation_path_points=count, navigation_target_index=target)
             self.previous_navigation = status
+            self.previous_navigation_ns = received_ns
         else:
             return
-        row['pc_receive_unix_ns'] = time.time_ns()
+        row['pc_receive_unix_ns'] = received_ns
         self.writer.writerow(row)
 
     def close(self):
@@ -284,7 +288,9 @@ class RealMappingWindow:
         ttk.Button(navigation_bar, text='手动控制', command=lambda: self.send_navigation(6)).pack(side='left', padx=6)
         self.nav_status = tk.StringVar(value='导航：等待连接。')
         ttk.Label(self.win, textvariable=self.nav_status).pack(fill='x', padx=8)
-        self.nav_sequence = 0; self.last_nav_received = 0
+        self.nav_sequence = 0; self.last_nav_received = 0; self.last_map_received = 0
+        self.connected_at = 0
+        self.last_nav_summary = ''
         self.pending_navigation = None
         self.nav_state = 0
         self.requested_plan = None
@@ -316,7 +322,8 @@ class RealMappingWindow:
         if not self.device or self.map_pose is None:
             self.nav_status.set('导航：请先连接并等待板端地图和位姿。')
             return
-        if self.nav_state in (NAV_PLANNING, NAV_RUNNING, NAV_RECOVERING) or self.pending_navigation:
+        if (self.nav_state >= len(NAV_STATES) or
+                self.nav_state in (NAV_PLANNING, NAV_RUNNING, NAV_RECOVERING) or self.pending_navigation):
             return
         self.send_navigation(NAV_PLAN, (event.xdata, event.ydata))
 
@@ -388,6 +395,8 @@ class RealMappingWindow:
         except OSError as exc:
             self.log_status.set(f'无法创建诊断日志 · {exc}')
         self.worker = threading.Thread(target=self.read_loop, args=(log,), daemon=True); self.worker.start()
+        self.connected_at = time.monotonic()
+        self.nav_status.set('导航：等待板端状态。')
         self.write_navigation_aux(NAV_GET_PATH, 0)
         self.status.set(f'已连接 {self.port.get()}，等待板端地图快照；请确认烧录了支持快照的固件。')
 
@@ -451,8 +460,6 @@ class RealMappingWindow:
         if self.pending_navigation and now-self.pending_navigation[2] > 2:
             self.pending_navigation = None
             self.nav_status.set('导航：未收到命令确认，请检查板端状态后重试。')
-        if self.device and self.last_nav_received and now-self.last_nav_received > 2:
-            self.nav_status.set('导航：板端状态反馈中断。')
         pose = None; received = False
         with self.map_lock:
             latest = self.latest_map; self.latest_map = None
@@ -478,16 +485,25 @@ class RealMappingWindow:
                     self.path_line.set_data([], [])
                     self.goal_dot.set_data([], [])
                     self.canvas.draw_idle()
-                self.nav_status.set(f'导航：{NAV_STATES[state]}；{NAV_ERRORS[error]}；路径点 {count}，目标 {min(target+1, count)}/{count}')
+                state_label = NAV_STATES[state] if state < len(NAV_STATES) else f'状态码 {state}'
+                error_label = NAV_ERRORS[error] if error < len(NAV_ERRORS) else f'原因码 {error}'
+                self.last_nav_summary = f'{state_label}；{error_label}；路径点 {count}，目标 {min(target+1, count)}/{count}'
+                self.nav_status.set(f'导航：{self.last_nav_summary}')
                 continue
             _, seq, pose, self.cells = item[:4]
             self.map_span = item[4] if len(item)>4 else BOARD_MAP_SPAN
             self.last = seq; self.count += 1; received = True
         if received:
+            self.last_map_received = now
             self.map_pose = pose
             self.draw(pose)
             snapshot_id = latest[5][0] if latest is not None and len(latest) == 6 else self.count
             self.status.set(f'显示板端闭运算地图；快照 {snapshot_id}，板端帧 {self.last}，CRC/格式错误 {self.parser.bad}')
+        since_status = self.last_nav_received or self.connected_at
+        if self.device and since_status and now - since_status > 2:
+            map_info = '，地图仍在刷新' if self.last_map_received and now - self.last_map_received <= 2 else ''
+            previous = f'上次收到：{self.last_nav_summary}' if self.last_nav_summary else ''
+            self.nav_status.set(f'导航：状态帧超时{map_info}。{previous}')
         if latest_path is not None and self.device:
             _, seq, points = latest_path
             if self.requested_plan is None or seq == self.requested_plan:
@@ -539,6 +555,9 @@ class RealMappingWindow:
     def disconnect(self):
         self.pending_navigation = None
         self.last_nav_received = 0
+        self.last_map_received = 0
+        self.connected_at = 0
+        self.last_nav_summary = ''
         self.nav_state = 0
         self.stop.set()
         if self.device:

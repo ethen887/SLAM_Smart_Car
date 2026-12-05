@@ -14,6 +14,10 @@ def path_frame(seq, points):
     body = struct.pack('<H', len(payload)) + payload
     return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
 
+def status_frame(state, error):
+    body = struct.pack('<HBBBBBBHH', 10, ord('N'), 1, 7, 0, state, error, 2, 1)
+    return b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+
 
 class NavigationUITest(unittest.TestCase):
     def test_split_path_and_bad_crc(self):
@@ -63,10 +67,20 @@ class NavigationUITest(unittest.TestCase):
             self.assertIn('自主恢复中', window.nav_status.get())
             self.assertIn('未找到通往终点的路线', window.nav_status.get())
             for error, reason in ((2, '等待有效地图位姿'), (11, '底盘里程计缺失或超时'),
-                                  (12, '等待足够的里程计样本'), (13, '等待车身停稳'), (14, '等待新的雷达观测')):
-                window.queue.put(('navigation', 7, 0, NAV_RECOVERING, error, 2, 1))
+                                  (12, '等待足够的里程计样本'), (13, '等待车身停稳'), (14, '等待新的雷达观测'),
+                                  (15, '定位未确认'), (16, '停车重规划')):
+                window.queue.put(window.parser.feed(status_frame(NAV_RECOVERING, error))[0])
                 window.tick()
                 self.assertIn(reason, window.nav_status.get())
+            window.queue.put(window.parser.feed(status_frame(42, 99))[0])
+            window.tick()
+            self.assertIn('状态码 42', window.nav_status.get())
+            self.assertIn('原因码 99', window.nav_status.get())
+            window.last_map_received = window.last_nav_received
+            window.last_nav_received -= 3
+            window.tick()
+            self.assertIn('地图仍在刷新', window.nav_status.get())
+            self.assertIn('原因码 99', window.nav_status.get())
             window.select_goal(click)
             device.write.assert_not_called()
             window.disconnect()

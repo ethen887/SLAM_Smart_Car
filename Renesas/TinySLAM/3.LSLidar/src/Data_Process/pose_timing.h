@@ -42,7 +42,9 @@ typedef enum {
 
 typedef struct {
     float linear_mps;
+    float angular_rps;
     uint64_t sample_us;
+    Stm32PoseDef pose;
 } OdomMotion;
 
 typedef struct {
@@ -165,7 +167,9 @@ static inline OdomMotionStatus pose_history_motion(const TimedPose *history, uin
         const float dx = current->x - earlier->x, dy = current->y - earlier->y;
         const float v = (dx * cosf(current->yaw) + dy * sinf(current->yaw)) * 1000.0f / (float)elapsed_ms;
         if (!isfinite(v) || !isfinite(earlier->yaw)) break;
-        *out = (OdomMotion){.linear_mps = v, .sample_us = latest->receive_us};
+        const float dyaw = current->yaw - earlier->yaw;
+        const float w = atan2f(sinf(dyaw), cosf(dyaw)) * 1000.0f / (float)elapsed_ms;
+        *out = (OdomMotion){.linear_mps = v, .angular_rps = w, .sample_us = latest->receive_us, .pose = *current};
         return ODOM_MOTION_READY;
     }
     return ODOM_MOTION_WAIT;

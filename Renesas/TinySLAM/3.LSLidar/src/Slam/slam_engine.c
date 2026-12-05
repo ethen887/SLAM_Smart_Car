@@ -5,6 +5,116 @@
 #include "slam_engine.h"
 #include <string.h>
 
+#define RECOVERY_SWEEP_START_FRAMES 14U
+#define RECOVERY_HEADING_SECTORS 8U
+#define RECOVERY_INNER_TILES 9U
+#define RECOVERY_SCORE 0.76f
+
+static const int8_t recovery_tiles[][2] = {
+    {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1},
+    {2, 0}, {-2, 0}, {0, 2}, {0, -2}, {2, 1}, {2, -1}, {-2, 1}, {-2, -1},
+    {1, 2}, {-1, 2}, {1, -2}, {-1, -2}, {2, 2}, {2, -2}, {-2, 2}, {-2, -2},
+};
+
+static void reset_recovery_scores(SlamEngine *engine)
+{
+    engine->nav_recovery_best_score = 0.0f;
+    engine->nav_recovery_alternate_score = 0.0f;
+}
+
+static void reset_recovery_sweep(SlamEngine *engine)
+{
+    engine->nav_recovery_slot = 0U;
+    reset_recovery_scores(engine);
+}
+
+/* 每次只搜索一个平移和航向窗口，把宽域搜索分散到停车后的多圈雷达上。 */
+static void recovery_search_window(const SlamEngine *engine, Pose *center, SlamMatcherConfig *cfg)
+{
+    const unsigned slot = engine->nav_recovery_slot;
+    const int8_t *tile = recovery_tiles[slot / RECOVERY_HEADING_SECTORS];
+    const unsigned sector = slot % RECOVERY_HEADING_SECTORS;
+    const int heading = (int)((sector + 1U) / 2U) * ((sector & 1U) ? 1 : -1);
+    center->x += 1.40f * tile[0];
+    center->y += 1.40f * tile[1];
+    center->theta = Slam_NormalizeAngle(center->theta + 0.78539816f * (float)heading);
+    cfg->linear_search_window_m = 0.76f;
+    cfg->angular_search_window_rad = 0.42f;
+    cfg->angular_step_rad = 0.035f;
+    cfg->min_score = 0.62f;
+    cfg->min_hit_ratio = 0.68f;
+}
+
+static bool distinct_recovery_pose(Pose a, Pose b)
+{
+    return hypotf(a.x - b.x, a.y - b.y) > 0.35f ||
+           fabsf(Slam_NormalizeAngle(a.theta - b.theta)) > 0.20f;
+}
+
+static bool recovery_pose_on_free_cell(const Map *map, Pose pose)
+{
+    const int x = (int)floorf((pose.x - map->c.origin_x) / map->c.resolution);
+    const int y = (int)floorf((pose.y - map->c.origin_y) / map->c.resolution);
+    if (x < 0 || y < 0 || x >= map->c.width || y >= map->c.height) return false;
+    const Cell *cell = &map->cells[y * map->c.width + x];
+    return cell->observed && cell->log_odds < 0.0f;
+}
+
+/* 端点重合也可能是另一条相似走廊，激光到达端点前不应穿过已有实墙。 */
+static float recovery_scan_score(const Map *map, const SlamScan *scan, const SlamMatchResult *match)
+{
+    const unsigned stride = (scan->ray_count + 47U) / 48U;
+    unsigned rays = 0U, through_wall = 0U;
+    for (unsigned i = 0; i < scan->ray_count; i += stride) {
+        const SlamCompactRay *ray = &scan->rays[i];
+        if (ray->distance < 0.45f) continue;
+        const float angle = match->pose.theta + ray->angle;
+        const float dx = cosf(angle), dy = sinf(angle);
+        ++rays;
+        for (float t = 0.20f; t < ray->distance - 0.18f; t += 0.06f) {
+            const int x = (int)floorf((match->pose.x + t * dx - map->c.origin_x) / map->c.resolution);
+            const int y = (int)floorf((match->pose.y + t * dy - map->c.origin_y) / map->c.resolution);
+            if (x < 0 || y < 0 || x >= map->c.width || y >= map->c.height) break;
+            const Cell *cell = &map->cells[y * map->c.width + x];
+            if (cell->observed && cell->log_odds >= 1.5f) {
+                ++through_wall;
+                break;
+            }
+        }
+    }
+    return rays > 0U ? match->score - 0.30f * (float)through_wall / (float)rays : 0.0f;
+}
+
+static void finish_recovery_slot(SlamEngine *engine, const SlamScan *scan, const SlamMatchResult *match)
+{
+    if (match->valid && !match->degenerate && recovery_pose_on_free_cell(&engine->front_map, match->pose)) {
+        const float score = recovery_scan_score(&engine->front_map, scan, match);
+        if (score > engine->nav_recovery_best_score) {
+            if (engine->nav_recovery_best_score > 0.0f &&
+                distinct_recovery_pose(match->pose, engine->nav_recovery_best_pose)) {
+                engine->nav_recovery_alternate_score = engine->nav_recovery_best_score;
+            }
+            engine->nav_recovery_best_score = score;
+            engine->nav_recovery_best_pose = match->pose;
+        } else if (score > engine->nav_recovery_alternate_score &&
+                   distinct_recovery_pose(match->pose, engine->nav_recovery_best_pose)) {
+            engine->nav_recovery_alternate_score = score;
+        }
+    }
+    const unsigned next = ++engine->nav_recovery_slot;
+    const unsigned end = RECOVERY_HEADING_SECTORS * (sizeof(recovery_tiles) / sizeof(recovery_tiles[0]));
+    if (next != RECOVERY_INNER_TILES * RECOVERY_HEADING_SECTORS && next != end) return;
+
+    /* 冻结地图时对比相隔较远的候选，避免相似走廊里随便选一个高分位姿。 */
+    if (engine->nav_recovery_best_score >= RECOVERY_SCORE &&
+        engine->nav_recovery_best_score >= engine->nav_recovery_alternate_score + 0.045f) {
+        engine->nav_relocation_transform = Slam_ComputeMapToOdom(engine->nav_recovery_best_pose, scan->odom_pose);
+        engine->nav_has_relocation_candidate = true;
+        reset_recovery_scores(engine);
+    }
+    if (next == end) reset_recovery_sweep(engine);
+}
+
 SlamConfig Slam_DefaultConfig(const MapConfig *map_cfg)
 {
     SlamConfig cfg;
@@ -139,6 +249,8 @@ void Slam_Reset(SlamEngine *engine)
     engine->backend_ready_to_commit = false;
     engine->front_grid_stale = false;
     engine->nav_lost_frames = 0U;
+    engine->nav_has_relocation_candidate = false;
+    reset_recovery_sweep(engine);
     engine->pending_count = 0U;
     memset(&engine->stats, 0, sizeof(engine->stats));
 }
@@ -149,6 +261,10 @@ void Slam_SetMode(SlamEngine *engine, SlamMode mode)
     if (mode == SLAM_MODE_MAPPING && engine->mode != SLAM_MODE_MAPPING && engine->front_grid_stale) {
         SlamMatcherGrid_BuildFromMap(&engine->front_grid, &engine->front_map, 0.0f);
         engine->front_grid_stale = false;
+    }
+    if (engine->mode != mode) {
+        engine->nav_has_relocation_candidate = false;
+        reset_recovery_sweep(engine);
     }
     engine->mode = mode;
 }
@@ -182,32 +298,33 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
     } else {
         pred = Slam_ApplyMapToOdom(engine->map_to_odom, scan->odom_pose);
         SlamMatcherConfig active_cfg = engine->cfg.frontend_cfg;
-        bool relocalizing = false;
         const bool tracking_lost = engine->nav_lost_frames >= SLAM_NAV_LOST_FRAMES;
-        if (engine->mode != SLAM_MODE_MAPPING) {
-            if (tracking_lost && (engine->nav_lost_frames % 3U) == 2U) {
-                /* 急刹打滑或剧烈撞击导致连续失配时自动扩窗重定位，绝不永久盲跑丢定位。 */
-                relocalizing = true;
-                active_cfg.linear_search_window_m = 0.64f;
-                active_cfg.angular_search_window_rad = 0.45f;
-                active_cfg.angular_step_rad = 0.035f;
-                active_cfg.translation_prior_weight = 0.02f;
-                active_cfg.rotation_prior_weight = 0.02f;
-                active_cfg.min_score = 0.65f;
-                active_cfg.min_hit_ratio = 0.65f;
-            } else {
-                /* 正常导航态保留 ±24 cm 搜索窗以跟住高速急刹打滑，同时适度提高先验与剪枝门限防卡顿。 */
-                active_cfg.linear_search_window_m = fminf(active_cfg.linear_search_window_m, 0.24f);
-                /* 航向由 IMU 融合里程计主导且急刹不会真实转向；收窄角度窗，防止刹车点头扫描被误锁成大转角。 */
-                active_cfg.angular_search_window_rad = fminf(active_cfg.angular_search_window_rad, 0.10f);
-                active_cfg.translation_prior_weight = fmaxf(active_cfg.translation_prior_weight, 0.22f);
-                active_cfg.rotation_prior_weight = fmaxf(active_cfg.rotation_prior_weight, 0.18f);
-                active_cfg.min_score = fmaxf(active_cfg.min_score, 0.45f);
-                active_cfg.min_hit_ratio = fmaxf(active_cfg.min_hit_ratio, 0.45f);
-            }
-        } else if (tracking_lost && (engine->nav_lost_frames % 3U) == 2U) {
-            /* 丢定位后切回手动建图时先尝试扩窗找回位姿，避免把重影写进已有地图。 */
-            relocalizing = true;
+        const bool stationary = hypotf(pred.x - prev_pose.x, pred.y - prev_pose.y) <= 0.025f &&
+                                fabsf(Slam_NormalizeAngle(pred.theta - prev_pose.theta)) <= 0.05f;
+        if (!stationary) {
+            engine->nav_has_relocation_candidate = false;
+            reset_recovery_sweep(engine);
+        }
+        const bool confirming = engine->nav_has_relocation_candidate;
+        float prior_score = 0.0f, prior_hit = 0.0f;
+        const bool recovering = engine->mode == SLAM_MODE_NAV_RECOVERY && tracking_lost;
+        bool prior_evaluated = recovering;
+        if (prior_evaluated) {
+            SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
+        }
+        const bool sweeping = recovering && stationary && !confirming &&
+                              (engine->nav_lost_frames >= RECOVERY_SWEEP_START_FRAMES ||
+                               engine->nav_recovery_slot > 0U || prior_score < 0.25f);
+        const bool wide_search = (engine->mode == SLAM_MODE_LOCALIZATION || engine->mode == SLAM_MODE_NAV_RECOVERY) &&
+                                 stationary && !sweeping &&
+                                 engine->nav_lost_frames % 9U == 8U;
+        const bool wide_relocation = wide_search || confirming;
+        const bool relocalizing = sweeping || wide_relocation ||
+                                  (tracking_lost && engine->mode != SLAM_MODE_NAV_UPDATE &&
+                                   (!recovering || stationary) &&
+                                   engine->nav_lost_frames % 3U == 2U);
+        Pose search_center = pred;
+        if (relocalizing) {
             active_cfg.linear_search_window_m = 0.64f;
             active_cfg.angular_search_window_rad = 0.45f;
             active_cfg.angular_step_rad = 0.035f;
@@ -215,22 +332,65 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
             active_cfg.rotation_prior_weight = 0.02f;
             active_cfg.min_score = 0.65f;
             active_cfg.min_hit_ratio = 0.65f;
+        } else if (engine->mode != SLAM_MODE_MAPPING) {
+            /* 收窄正常导航的航向窗口，抑制急刹点头或遮挡引起的伪匹配。 */
+            active_cfg.linear_search_window_m = fminf(active_cfg.linear_search_window_m, 0.24f);
+            active_cfg.angular_search_window_rad = fminf(active_cfg.angular_search_window_rad, 0.10f);
+            active_cfg.translation_prior_weight = fmaxf(active_cfg.translation_prior_weight, 0.22f);
+            active_cfg.rotation_prior_weight = fmaxf(active_cfg.rotation_prior_weight, 0.18f);
+            active_cfg.min_score = fmaxf(active_cfg.min_score, 0.45f);
+            active_cfg.min_hit_ratio = fmaxf(active_cfg.min_hit_ratio, 0.45f);
         }
-        bool ran = SlamMatcher_Match(&engine->front_grid, scan, pred,
+        if (sweeping) {
+            recovery_search_window(engine, &search_center, &active_cfg);
+        } else if (wide_relocation) {
+            /* 仅在地图冻结、车已停下且连续失配时扩窗，下一帧在候选附近复核。 */
+            active_cfg.linear_search_window_m = 1.20f;
+            active_cfg.angular_search_window_rad = 0.75f;
+            active_cfg.angular_step_rad = 0.035f;
+            active_cfg.min_score = 0.76f;
+            active_cfg.min_hit_ratio = 0.76f;
+            if (confirming) {
+                search_center = Slam_ApplyMapToOdom(engine->nav_relocation_transform, scan->odom_pose);
+                active_cfg.linear_search_window_m = 0.12f;
+                active_cfg.angular_search_window_rad = 0.10f;
+                active_cfg.angular_step_rad = 0.025f;
+            }
+        }
+        bool ran = SlamMatcher_Match(&engine->front_grid, scan, search_center,
                                      &active_cfg, &match);
         engine->stats.last_match = match;
+        engine->nav_has_relocation_candidate = false;
 
         corrected = pred;
-        float prior_score = 0.0f, prior_hit = 0.0f;
-        bool prior_evaluated = false;
         if (ran && match.valid && !match.degenerate) {
             const float corr_dist = hypotf(match.pose.x - pred.x, match.pose.y - pred.y);
             const float corr_yaw = fabsf(Slam_NormalizeAngle(match.pose.theta - pred.theta));
             bool accept = true;
-            if (relocalizing) {
+            if (sweeping) {
+                accept = false;
+            } else if (wide_relocation) {
+                if (!prior_evaluated) SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
+                prior_evaluated = true;
+                const bool strong = match.score >= active_cfg.min_score &&
+                                    match.hit_ratio >= active_cfg.min_hit_ratio && match.score >= prior_score + 0.15f;
+                accept = strong && confirming &&
+                         recovery_pose_on_free_cell(&engine->front_map, match.pose) &&
+                         recovery_scan_score(&engine->front_map, scan, &match) >= RECOVERY_SCORE &&
+                         hypotf(match.pose.x - search_center.x, match.pose.y - search_center.y) <= 0.10f &&
+                         fabsf(Slam_NormalizeAngle(match.pose.theta - search_center.theta)) <= 0.08f;
+                if (strong && !confirming) {
+                    engine->nav_relocation_transform = Slam_ComputeMapToOdom(match.pose, scan->odom_pose);
+                    engine->nav_has_relocation_candidate = true;
+                }
+            } else if (relocalizing) {
                 accept = (match.score >= 0.65f && match.hit_ratio >= 0.65f);
             } else if (engine->mode != SLAM_MODE_MAPPING) {
-                if (tracking_lost || corr_yaw > 0.06f) {
+                if (tracking_lost) {
+                    /* 短暂遮挡消失后允许在行驶中重新锁定原位姿，较大的跳变留给停车重定位。 */
+                    accept = engine->mode == SLAM_MODE_NAV_UPDATE && corr_dist <= 0.07f &&
+                             corr_yaw <= 0.035f && match.score >= 0.78f && match.hit_ratio >= 0.78f;
+                } else if (corr_yaw > 0.06f) {
                     /* 单帧航向修正超过 3.4° 而 IMU 未见转动：判为急刹点头/遮挡造成的伪匹配，拒绝。 */
                     accept = false;
                 } else if (corr_dist > 0.10f) {
@@ -261,9 +421,11 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 engine->map_to_odom = Slam_ComputeMapToOdom(corrected, scan->odom_pose);
                 engine->stats.frontend_accepted++;
                 engine->nav_lost_frames = 0U;
+                reset_recovery_sweep(engine);
                 match_accepted = true;
             }
         }
+        if (sweeping) finish_recovery_slot(engine, scan, &match);
         if (!match_accepted) {
             engine->stats.frontend_fallback++;
             /* 导航实际保留的是 pred，拒绝的高分候选不能证明当前位置可靠。 */
@@ -286,7 +448,7 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
     engine->last_pose = corrected;
     if (out_map_pose) *out_map_pose = corrected;
 
-    if (engine->mode == SLAM_MODE_LOCALIZATION) {
+    if (engine->mode == SLAM_MODE_LOCALIZATION || engine->mode == SLAM_MODE_NAV_RECOVERY) {
         return true; // 纯定位态：严格冻结地图，仅输出修正位姿
     }
     if (engine->mode == SLAM_MODE_NAV_UPDATE) {

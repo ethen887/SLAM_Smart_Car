@@ -123,6 +123,8 @@ void new_thread0_entry(void *pvParameters)
             App_BuildMap_SetLocalizationMode(false);
         } else if (g_navigation_state == NAV_RUNNING) {
             App_BuildMap_SetNavLiveUpdateMode(true);
+        } else if (g_navigation_state == NAV_RECOVERING) {
+            App_BuildMap_SetNavRecoveryMode();
         } else {
             App_BuildMap_SetLocalizationMode(true);
         }
