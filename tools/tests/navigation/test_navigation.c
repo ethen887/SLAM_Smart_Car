@@ -199,7 +199,9 @@ static void test_dynamic_start(void)
     assert(App_NavigationPlan_QueryDynamicCost(0.46f, 0.02f) == NAV_COST_FREE);
     assert(App_NavigationPlan_QueryFusedCost(0.46f, 0.02f) == NAV_COST_LETHAL);
     assert(App_NavigationPlan_QueryFusedCost(0.50f, 0.02f) == NAV_COST_INSCRIBED);
-    assert(App_NavigationPlan_QueryFusedCost(0.54f, 0.02f) == NAV_COST_FREE);
+    assert(App_NavigationPlan_QueryFusedCost(0.54f, 0.02f) == NAV_COST_INSCRIBED);
+    const uint8_t wall_margin = App_NavigationPlan_QueryFusedCost(0.58f, 0.02f);
+    assert(wall_margin > NAV_COST_FREE && wall_margin < NAV_COST_INSCRIBED);
 
     /* 起步前窗口内的真实障碍（宽 12 cm = 3 格）须保留其地图坐标，即使强刷静态层。 */
     const Pose shifted_scan = {0.02f, 0.10f, 0.0f};
@@ -211,6 +213,12 @@ static void test_dynamic_start(void)
     feed_obstacle_bar(shifted_scan, 0.02f, 0.25f, 0.04f, 0.0f, now_ms);
     App_NavigationPlan_SyncLocalMap(shifted_scan, now_ms, false);
     assert(NavLocalMap_HasConfirmedObstacle(&g_nav_local_map, 0.02f, 0.25f));
+    assert(App_NavigationPlan_QueryFusedCost(0.02f, 0.34f) == NAV_COST_INSCRIBED);
+    const uint8_t near_obstacle = App_NavigationPlan_QueryFusedCost(0.02f, 0.38f);
+    const uint8_t farther_obstacle = App_NavigationPlan_QueryFusedCost(0.02f, 0.50f);
+    assert(near_obstacle < NAV_COST_INSCRIBED && near_obstacle > farther_obstacle);
+    assert(farther_obstacle > NAV_COST_FREE);
+    assert(App_NavigationPlan_QueryFusedCost(0.02f, 0.70f) == NAV_COST_FREE);
     App_Navigation_OnRemoteStart(30, 1000);
     assert(App_NavigationPlan_QueryDynamicCost(0.02f, 0.25f) == NAV_COST_LETHAL);
     assert(g_navigation_state == NAV_RUNNING);
@@ -289,6 +297,29 @@ static void test_blocked_start(bool persistent)
 }
 
 typedef enum { DROP_POSE, FREEZE_ODOMETRY, DROP_MOTION_TX } FeedbackFault;
+
+static void test_unconfirmed_localization_brakes(void)
+{
+    robot = (Pose){.theta = 1.5707963f};
+    App_Navigation_Init();
+    preview(18, 0.0f, 1.2f);
+    App_Navigation_OnRemoteStart(36, 1500);
+    for (unsigned i = 0; i < 100 && robot.y < 0.20f; ++i) step();
+    assert(g_navigation_state == NAV_RUNNING && mode_out == 1 && robot.y >= 0.20f);
+
+    /* 里程计声称已到终点，局部雷达包保持新鲜，但没有匹配过地图的完整扫描。 */
+    App_BuildMap_SetSlamEnabled(true);
+    App_BuildMap_SetLocalizationMode(true);
+    robot.y = 1.2f;
+    const Ray clear = {.distance = 3.0f};
+    for (unsigned i = 0; i < 50; ++i) {
+        App_NavigationPlan_OnLidarRays(robot, &clear, 1, (uint32_t)(clock_us / 1000U));
+        step();
+        assert(g_navigation_state == NAV_RECOVERING && mode_out == 2);
+    }
+    assert(g_navigation_error == NAV_LOCALIZATION_UNCERTAIN && g_navigation_replans == 0U);
+    App_BuildMap_SetSlamEnabled(false);
+}
 
 static void test_feedback_recovery(FeedbackFault fault)
 {
@@ -487,6 +518,24 @@ static void test_detour_collision_authority(void)
                            &target, detour_wall_cost, &wall_x, NULL, &out);
     }
     assert(avoid.mode == NAV_AVOID_SCAN && out.action == NAV_AVOID_ACTION_BRAKE);
+
+    /* 跨过 ±π 时仍累计真实转角，原地绕到一整圈前必须停车。 */
+    for (int sign = -1; sign <= 1; sign += 2) {
+        NavLocalAvoid_Reset(&avoid);
+        avoid.mode = NAV_AVOID_DETOUR;
+        target = 25U;
+        Pose turning = {1.0f, 0.20f, 0.0f};
+        for (unsigned i = 0; i <= 44U; ++i) {
+            const float yaw = sign * (3.10f + 0.10f * i);
+            turning.theta = atan2f(sinf(yaw), cosf(yaw));
+            NavLocalAvoid_Step(&avoid, &path, &profile, turning, 0.0f, 0.0f, 0.0f, 0.02f, true,
+                               &target, detour_wall_cost, &wall_x, NULL, &out);
+            if (i <= 40U) assert(out.action == NAV_AVOID_ACTION_DRIVE);
+            if (out.action == NAV_AVOID_ACTION_REPLAN) break;
+        }
+        assert(out.mode == NAV_AVOID_SCAN && out.action == NAV_AVOID_ACTION_REPLAN);
+        assert(out.v == 0.0f && out.w == 0.0f);
+    }
 }
 
 static uint8_t corner_wall_cost(float x, float y, void *ctx)
@@ -692,7 +741,7 @@ static void test_static_clear_evidence(void)
 
 typedef enum { SIDE_OPEN, SIDE_CLEARED_BY_LIDAR, SIDE_BLOCKED } SidePassage;
 
-static void test_local_detour_around_cone(void)
+static void test_local_detour_around_cone(float preferred_side, bool unknown_side)
 {
     for (unsigned i = 0; i < BUILD_MAP_CELLS; ++i) {
         g_build_map_cells[i] = (Cell){.observed = 1, .log_odds = -1.0f};
@@ -703,6 +752,22 @@ static void test_local_detour_around_cone(void)
     preview(22, robot.x, goal_y);
     const unsigned initial_path_count = (unsigned)g_nav_path.count;
     App_Navigation_OnRemoteStart(45, 2150);
+    if (preferred_side != 0.0f || unknown_side) {
+        /* 固定原路线，在局部地图中设置窄墙或未观测区域。 */
+        for (int gy = 0; gy < BUILD_MAP_HEIGHT; ++gy) {
+            const float y = BUILD_MAP_ORIGIN_Y + (gy + 0.5f) * BUILD_MAP_RESOLUTION;
+            if (y < 0.70f || y > 2.50f) continue;
+            for (int gx = 0; gx < BUILD_MAP_WIDTH; ++gx) {
+                const float x = BUILD_MAP_ORIGIN_X + (gx + 0.5f) * BUILD_MAP_RESOLUTION;
+                const float offset = preferred_side == 0.0f ? fabsf(x - center_x)
+                                                             : (x - center_x) * -preferred_side;
+                Cell *cell = &g_build_map_cells[gy * BUILD_MAP_WIDTH + gx];
+                if (unknown_side && offset >= 0.10f) cell->observed = 0;
+                if (!unknown_side && fabsf(offset - 0.40f) < 0.01f) cell->log_odds = 3.0f;
+            }
+        }
+        ++g_build_map_obstacle_revision;
+    }
     simulate_inertia = true;
     connected = false;
     bool used_local_detour = false;
@@ -727,6 +792,7 @@ static void test_local_detour_around_cone(void)
         }
         if (previous_y < cone_y && robot.y >= cone_y) {
             assert(fabsf(robot.x - center_x) > NAV_BODY_RADIUS_M + 0.04f);
+            assert(preferred_side == 0.0f || (robot.x - center_x) * preferred_side > 0.0f);
             passed_cone = true;
         }
     }
@@ -770,10 +836,11 @@ static void test_global_detour(SidePassage side)
     App_Navigation_OnRemoteStart(34, 1400);
     bool crossed_side_opening = false;
     bool used_local_detour = false;
+    bool braked_for_replan = false;
     unsigned scan_braked_ticks = 0U;
 
     for (unsigned i = 0; i < 1800 && g_navigation_state != NAV_DONE; ++i) {
-        assert(g_navigation_state == NAV_RUNNING);
+        assert(g_navigation_state == NAV_RUNNING || g_navigation_state == NAV_RECOVERING);
         Ray rays[43];
         int n = 0;
         for (int x = -6; x <= 6; ++x) {
@@ -793,7 +860,11 @@ static void test_global_detour(SidePassage side)
         App_NavigationPlan_OnLidarRays(robot, rays, n, (uint32_t)(clock_us / 1000U));
         const float previous_y = robot.y;
         step();
-        assert(g_navigation_replans == 0U);
+        if (g_navigation_state == NAV_RECOVERING) {
+            assert(mode_out == 2);
+            braked_for_replan = true;
+        }
+        if (g_navigation_replans) assert(braked_for_replan);
         assert(App_NavigationPlan_CheckFootprint(robot.x, robot.y) == NAV_FOOTPRINT_CLEAR);
         if (g_navigation_avoid_mode == NAV_AVOID_DETOUR) used_local_detour = true;
         if (previous_y < wall_y_m && robot.y >= wall_y_m) {
@@ -808,9 +879,9 @@ static void test_global_detour(SidePassage side)
         }
     }
     if (side == SIDE_BLOCKED) {
-        assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_OBSTACLE &&
+        assert(g_navigation_state == NAV_RECOVERING && g_navigation_error == NAV_NO_ROUTE &&
                g_navigation_avoid_mode == NAV_AVOID_SCAN && mode_out == 2);
-        assert(g_navigation_replans == 0U && !crossed_side_opening && scan_braked_ticks >= 80U);
+        assert(g_navigation_replans == 1U && !crossed_side_opening && scan_braked_ticks >= 80U);
         return;
     }
     if (g_navigation_state != NAV_DONE) {
@@ -818,7 +889,7 @@ static void test_global_detour(SidePassage side)
                 side, g_navigation_state, g_navigation_error, g_navigation_avoid_mode,
                 (unsigned long)g_navigation_replans, robot.x, robot.y, robot.theta);
     }
-    assert(used_local_detour && crossed_side_opening && g_navigation_replans == 0U);
+    assert(used_local_detour && crossed_side_opening && g_navigation_replans == 1U);
     assert(g_navigation_state == NAV_DONE && hypotf(robot.x - 0.02f, robot.y - goal_y) <= goal_tolerance_m);
 }
 
@@ -879,9 +950,9 @@ static void test_corridor_inflation(void)
     const unsigned center_y = BUILD_MAP_HEIGHT / 2U;
     const unsigned center_x = BUILD_MAP_WIDTH / 2U;
 
-    /* ±1 格时碰撞，±2 格时可通行，足够长的直道可达到巡航上限。 */
+    /* ±2 格时碰撞，±3 格时可通行，足够长的直道可达到巡航上限。 */
     NavPath path;
-    for (unsigned half_width = 1U; half_width <= 2U; ++half_width) {
+    for (unsigned half_width = 2U; half_width <= 3U; ++half_width) {
         for (unsigned y = 0; y < BUILD_MAP_HEIGHT; ++y) {
             const bool wall = y == center_y - half_width || y == center_y + half_width;
             for (unsigned x = 0; x < BUILD_MAP_WIDTH; ++x) {
@@ -890,7 +961,7 @@ static void test_corridor_inflation(void)
             }
         }
         const NavPlanResult result = App_NavigationPlan_Create(1.50f, robot.y, &path);
-        if (half_width == 1U) {
+        if (half_width == 2U) {
             assert(result == NAV_PLAN_ENDPOINT_BLOCKED);
         } else {
             assert(result == NAV_PLAN_OK);
@@ -921,7 +992,7 @@ static void test_corridor_inflation(void)
     preview(15, goal_x, robot.y);
     const uint8_t center = g_build_map_obstacles[center_y * BUILD_MAP_WIDTH + center_x];
     const uint8_t near = g_build_map_obstacles[(center_y + 7U) * BUILD_MAP_WIDTH + center_x];
-    const uint8_t soft = g_build_map_obstacles[(center_y + 8U) * BUILD_MAP_WIDTH + center_x];
+    const uint8_t soft = g_build_map_obstacles[(center_y + 9U) * BUILD_MAP_WIDTH + center_x];
     const uint8_t beyond = g_build_map_obstacles[(center_y + 25U) * BUILD_MAP_WIDTH + center_x];
     assert(center > NAV_COST_FREE && center < soft);
     assert(near == NAV_COST_INSCRIBED && soft < near && beyond == NAV_COST_FREE);
@@ -929,7 +1000,9 @@ static void test_corridor_inflation(void)
     App_NavigationPlan_SyncLocalMap(robot, (uint32_t)(clock_us / 1000U), true);
     assert(App_NavigationPlan_QueryFusedCost(robot.x, robot.y + 0.20f) == NAV_COST_INSCRIBED);
     assert(App_NavigationPlan_QueryFusedCost(robot.x, robot.y + 0.28f) == NAV_COST_INSCRIBED);
-    assert(App_NavigationPlan_QueryFusedCost(robot.x, robot.y + 0.32f) == NAV_COST_FREE);
+    assert(App_NavigationPlan_QueryFusedCost(robot.x, robot.y + 0.32f) == NAV_COST_INSCRIBED);
+    const uint8_t wall_margin = App_NavigationPlan_QueryFusedCost(robot.x, robot.y + 0.36f);
+    assert(wall_margin > NAV_COST_FREE && wall_margin < NAV_COST_INSCRIBED);
 
     App_Navigation_OnRemoteStart(34, 1400);
     simulated_drive_deadband = 0.12f;
@@ -1322,6 +1395,7 @@ int main(void)
         assert(g_navigation_state == NAV_STOPPED && mode_out == 2);
     }
     test_dynamic_start();
+    test_unconfirmed_localization_brakes();
     test_blocked_start(false);
     test_blocked_start(true);
     test_feedback_recovery(DROP_POSE);
@@ -1340,7 +1414,10 @@ int main(void)
     test_collision_recovery(true);
     test_goal_without_final_heading();
     test_static_clear_evidence();
-    test_local_detour_around_cone();
+    test_local_detour_around_cone(0.0f, false);
+    test_local_detour_around_cone(1.0f, false);
+    test_local_detour_around_cone(1.0f, true);
+    test_local_detour_around_cone(0.0f, true);
     test_global_detour(SIDE_OPEN);
     test_global_detour(SIDE_CLEARED_BY_LIDAR);
     test_global_detour(SIDE_BLOCKED);

@@ -19,7 +19,10 @@ typedef struct {
     float y;
 } NavAvoidPoint;
 
-/** @brief 查询世界坐标 (x, y) 处代价值的回调函数原型，与底层存储解耦。 */
+/** @brief 地图范围内尚未观测，绕行候选优先避开。 */
+#define NAV_AVOID_COST_UNOBSERVED (NAV_COST_INSCRIBED - 1U)
+
+/** @brief 查询碰撞及净空代价，保留 NAV_AVOID_COST_UNOBSERVED 表示未观测。 */
 typedef uint8_t (*NavAvoidCostFn)(float x, float y, void *ctx);
 
 /** @brief 动态避障状态机运行阶段（数值便于调试观测）。 */
@@ -81,6 +84,7 @@ typedef struct {
     float stuck_timer_s;
     float replan_cooldown_timer_s;
     float best_progress_s;
+    float turn_without_progress_rad; /**< 离开原路线后未向前推进时的累计转角。 */
     Pose detour_origin;             /**< 绕行起点及该处原路线航向。 */
     float best_lateral_progress_m;  /**< 已计入进展的最大绕行横向位移。 */
     bool detour_origin_valid;

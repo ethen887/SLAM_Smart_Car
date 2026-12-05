@@ -93,6 +93,8 @@ bool g_build_map_send_raw_rays = false;
 uint32_t g_build_map_snapshots_sent;
 volatile uint32_t g_build_map_obstacle_revision;
 uint32_t g_slam_scans;
+uint32_t g_slam_pose_revision;
+static uint64_t last_slam_scan_us, last_accepted_fix_us;
 uint32_t g_slam_keyframes;
 uint32_t g_slam_loop_closures;
 float g_slam_last_score;
@@ -338,6 +340,8 @@ void App_BuildMap_Init(void)
     map_swap_us = 0;
     diagnostic_event_id = diagnostic_dropped = 0;
     g_slam_scans = 0;
+    g_slam_pose_revision = 0;
+    last_slam_scan_us = last_accepted_fix_us = 0;
     g_slam_keyframes = 0;
     g_slam_loop_closures = 0;
     g_slam_last_score = 0.0f;
@@ -407,6 +411,7 @@ void App_BuildMap_Init(void)
 
 void App_BuildMap_SetSlamEnabled(bool enabled)
 {
+    if (enabled && !slam_enabled) last_slam_scan_us = last_accepted_fix_us = 0;
     slam_enabled = enabled;
     if (enabled && map_ready) {
         SlamScanAccum_Reset(&s_fast_sram.accum);
@@ -489,6 +494,16 @@ bool App_BuildMap_GetRobotPose(Pose *pose)
     return true;
 }
 
+bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us)
+{
+    const uint64_t max_scan_age_us = 750000U;
+    if (!slam_enabled) return true;
+    if (!map_ready || last_accepted_fix_us == 0U || now_us < last_slam_scan_us ||
+        now_us - last_slam_scan_us > max_scan_age_us ||
+        s_sdram_pool->engine.nav_lost_frames >= SLAM_NAV_LOST_FRAMES) return false;
+    return confirmed_after_us == 0U || last_accepted_fix_us > confirmed_after_us;
+}
+
 void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm32PoseDef *sample,
                            uint64_t observed_at_us)
 {
@@ -561,6 +576,15 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             g_slam_frontend_us = (uint32_t)(gpt_get_timestamp_us() - t0);
         }
         if (stepped) {
+            last_slam_scan_us = observed_at_us;
+            const bool accepted = engine->stats.frontend_accepted != accepted_before;
+            if (accepted) {
+                last_accepted_fix_us = observed_at_us;
+                if (hypotf(corrected.x - predicted.x, corrected.y - predicted.y) > 0.15f ||
+                    fabsf(Slam_NormalizeAngle(corrected.theta - predicted.theta)) > 0.10f) {
+                    g_slam_pose_revision++;
+                }
+            }
             if (engine->stats.nav_obstacles_added + engine->stats.nav_obstacles_cleared != nav_changes_before) {
                 g_build_map_obstacle_revision++;
             }
@@ -573,7 +597,7 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             if (!initialized) flags |= SLAM_LOG_BOOTSTRAP;
             if (match->valid) flags |= SLAM_LOG_VALID;
             if (match->degenerate) flags |= SLAM_LOG_DEGENERATE;
-            if (engine->stats.frontend_accepted != accepted_before) flags |= SLAM_LOG_ACCEPTED;
+            if (accepted) flags |= SLAM_LOG_ACCEPTED;
             send_slam_diagnostic(SLAM_LOG_MATCH, flags, t0, predicted, corrected, match);
         }
     }

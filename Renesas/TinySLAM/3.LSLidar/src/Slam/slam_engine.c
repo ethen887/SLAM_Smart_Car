@@ -183,8 +183,9 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
         pred = Slam_ApplyMapToOdom(engine->map_to_odom, scan->odom_pose);
         SlamMatcherConfig active_cfg = engine->cfg.frontend_cfg;
         bool relocalizing = false;
+        const bool tracking_lost = engine->nav_lost_frames >= SLAM_NAV_LOST_FRAMES;
         if (engine->mode != SLAM_MODE_MAPPING) {
-            if (engine->nav_lost_frames >= 2U && (engine->nav_lost_frames % 3U) == 2U) {
+            if (tracking_lost && (engine->nav_lost_frames % 3U) == 2U) {
                 /* 急刹打滑或剧烈撞击导致连续失配时自动扩窗重定位，绝不永久盲跑丢定位。 */
                 relocalizing = true;
                 active_cfg.linear_search_window_m = 0.64f;
@@ -204,7 +205,7 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 active_cfg.min_score = fmaxf(active_cfg.min_score, 0.45f);
                 active_cfg.min_hit_ratio = fmaxf(active_cfg.min_hit_ratio, 0.45f);
             }
-        } else if (engine->nav_lost_frames >= 2U && (engine->nav_lost_frames % 3U) == 2U) {
+        } else if (tracking_lost && (engine->nav_lost_frames % 3U) == 2U) {
             /* 丢定位后切回手动建图时先尝试扩窗找回位姿，避免把重影写进已有地图。 */
             relocalizing = true;
             active_cfg.linear_search_window_m = 0.64f;
@@ -219,6 +220,9 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                                      &active_cfg, &match);
         engine->stats.last_match = match;
 
+        corrected = pred;
+        float prior_score = 0.0f, prior_hit = 0.0f;
+        bool prior_evaluated = false;
         if (ran && match.valid && !match.degenerate) {
             const float corr_dist = hypotf(match.pose.x - pred.x, match.pose.y - pred.y);
             const float corr_yaw = fabsf(Slam_NormalizeAngle(match.pose.theta - pred.theta));
@@ -226,12 +230,12 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
             if (relocalizing) {
                 accept = (match.score >= 0.65f && match.hit_ratio >= 0.65f);
             } else if (engine->mode != SLAM_MODE_MAPPING) {
-                if (corr_yaw > 0.06f) {
+                if (tracking_lost || corr_yaw > 0.06f) {
                     /* 单帧航向修正超过 3.4° 而 IMU 未见转动：判为急刹点头/遮挡造成的伪匹配，拒绝。 */
                     accept = false;
                 } else if (corr_dist > 0.10f) {
-                    float prior_score = 0.0f, prior_hit = 0.0f;
                     SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
+                    prior_evaluated = true;
                     const bool high_lock = (match.score >= 0.72f && match.hit_ratio >= 0.72f &&
                                             match.score + 0.01f >= prior_score);
                     const bool skid_recovery = (match.score >= 0.60f && match.hit_ratio >= 0.60f &&
@@ -258,22 +262,21 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 engine->stats.frontend_accepted++;
                 engine->nav_lost_frames = 0U;
                 match_accepted = true;
-            } else {
-                corrected = pred;
-                engine->stats.frontend_fallback++;
-                if (match.score < 0.45f) {
-                    if (engine->nav_lost_frames < 60000U) engine->nav_lost_frames++;
-                } else if (match.score >= 0.55f) {
-                    engine->nav_lost_frames = 0U;
-                }
             }
-        } else {
-            // 退化（如纯直走廊，得分仍高）不算丢定位；仅当得分真正跌破 0.45 才累计失配触发扩窗重定位。
-            corrected = pred;
+        }
+        if (!match_accepted) {
             engine->stats.frontend_fallback++;
-            if (match.score < 0.45f) {
-                if (engine->nav_lost_frames < 60000U) engine->nav_lost_frames++;
-            } else if (match.score >= 0.55f) {
+            /* 导航实际保留的是 pred，拒绝的高分候选不能证明当前位置可靠。 */
+            if (!prior_evaluated) {
+                SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
+            }
+            const bool mismatched = prior_score < 0.45f || prior_hit < 0.45f ||
+                                    (ran && match.valid && !match.degenerate &&
+                                     match.score >= 0.65f && match.score > prior_score + 0.14f);
+            if (tracking_lost || mismatched) {
+                engine->nav_lost_frames = engine->nav_lost_frames < 60000U
+                                              ? engine->nav_lost_frames + 1U : SLAM_NAV_LOST_FRAMES;
+            } else {
                 engine->nav_lost_frames = 0U;
             }
         }

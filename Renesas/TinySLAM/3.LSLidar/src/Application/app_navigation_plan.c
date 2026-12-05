@@ -39,8 +39,8 @@ static void ensure_local_map_ready(void)
 #define OCCUPIED_LOG_ODDS 1.5f /**< 与原有底盘障碍检查一致。 */
 #define NAVFN_QUEUE_SIZE 10000U /**< 与参考 NavFn 的 PRIORITYBUFSIZE 一致。 */
 #define NAV_PLAN_CLEARANCE_RADIUS_M 0.72f /**< 全局规划中的障碍软代价半径。 */
-#define NAV_PLAN_OPEN_MAX_COST 30U /**< 首轮规划要求距墙约 0.40 m。 */
-#define NAV_PLAN_COMPACT_MAX_COST 64U /**< 宽路不连通时，优先寻找约 0.28 m 净空的路线。 */
+#define NAV_PLAN_OPEN_MAX_COST 41U /**< 首轮规划要求距墙约 0.40 m。 */
+#define NAV_PLAN_COMPACT_MAX_COST 87U /**< 宽路不连通时，优先寻找约 0.28 m 净空的路线。 */
 #define NAV_PLAN_ENDPOINT_ACCESS_M 0.55f /**< 起终点靠墙时，就近接入宽路的搜索半径。 */
 
 typedef struct {

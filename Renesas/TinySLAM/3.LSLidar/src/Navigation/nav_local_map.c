@@ -21,8 +21,8 @@ void NavLocalMap_DefaultConfig(NavLocalMapConfig *cfg)
     cfg->min_range_m = 0.14f;
     cfg->max_range_m = 2.30f;
     cfg->inscribed_radius_m = NAV_BODY_RADIUS_M;
-    cfg->inflation_radius_m = NAV_BODY_RADIUS_M + NAV_OBSTACLE_MARGIN_M;
-    cfg->cost_scaling_factor = 10.0f;
+    cfg->inflation_radius_m = 0.40f;
+    cfg->cost_scaling_factor = 15.0f;  /* 越靠近障碍代价越高，避免远侧墙面主导局部转向。 */
     cfg->hit_increment = 90U;
     cfg->clear_decrement = 55U;
     cfg->confirm_threshold = 120U;

@@ -299,6 +299,7 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
     const float current_v = fmaxf(last_v, measured_v);
 
     bool found = false;
+    bool best_touches_unobserved = true;
     float best_cost = 1e30f;
     float best_target_w = 0.0f;
 
@@ -330,6 +331,7 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
             float min_dist_g = 1e30f;
             float eval_x = cx, eval_y = cy, eval_th = cth;
             bool collided = false;
+            bool touches_unobserved = false;
 
             for (int s = 0; s < ROLLOUT_STEPS; ++s) {
                 const float step_t = (s == 0) ? dt : sim_dt;
@@ -351,6 +353,7 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                     collided = true;
                     break;
                 }
+                touches_unobserved |= c == NAV_AVOID_COST_UNOBSERVED;
                 const float fc = (float)c;
                 if (fc > max_c) max_c = fc;
                 sum_c += fc;
@@ -376,6 +379,7 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                         collided = true;
                         break;
                     }
+                    touches_unobserved |= c == NAV_AVOID_COST_UNOBSERVED;
                     const float fc = (float)c;
                     if (fc > max_c) max_c = fc;
                     sum_c += fc;
@@ -407,8 +411,11 @@ static bool select_detour_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float r
                 score += 0.45f;
             }
 
-            if (!found || score < best_cost) {
+            /* 先比较是否全程已观测，同一档内再比较净空和运动代价。 */
+            if (!found || (!touches_unobserved && best_touches_unobserved) ||
+                (touches_unobserved == best_touches_unobserved && score < best_cost)) {
                 found = true;
+                best_touches_unobserved = touches_unobserved;
                 best_cost = score;
                 best_target_w = wc;
                 *out_v = v_lim;
@@ -440,6 +447,7 @@ static bool select_pivot_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float ry
     const float step_m = 0.04f;
 
     bool found = false;
+    bool best_touches_unobserved = true;
     float best_score = 1e30f;
     float best_delta = 0.0f;
 
@@ -451,6 +459,7 @@ static bool select_pivot_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float ry
         int req_steps = 0;
         float free_d = 0.0f;
         bool blocked_req = false;
+        bool touches_unobserved = false;
 
         for (float d = step_m; d <= probe_max_m + 1e-4f; d += step_m) {
             const uint8_t c = query_cost(fused_fn, fused_ctx, pose.x + d * ux, pose.y + d * uy);
@@ -460,6 +469,7 @@ static bool select_pivot_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float ry
             }
             free_d = d;
             if (d <= req_clear_m + 1e-4f) {
+                touches_unobserved |= c == NAV_AVOID_COST_UNOBSERVED;
                 const float fc = (float)c;
                 if (fc > max_c) max_c = fc;
                 sum_c += fc;
@@ -478,8 +488,10 @@ static bool select_pivot_cmd(NavLocalAvoid *avoid, Pose pose, float rx, float ry
         if (avoid->side_bias != 0 && (delta * (float)avoid->side_bias) < 0.0f) {
             score += 1.20f;
         }
-        if (!found || score < best_score) {
+        if (!found || (!touches_unobserved && best_touches_unobserved) ||
+            (touches_unobserved == best_touches_unobserved && score < best_score)) {
             found = true;
+            best_touches_unobserved = touches_unobserved;
             best_score = score;
             best_delta = delta;
         }
@@ -731,6 +743,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
     if (!isfinite(dt) || dt <= 0.0f) dt = 0.02f;
     dt = clampf(dt, 0.005f, 0.10f);
 
+    const float yaw_step = avoid->has_last_pose ? wrap_angle(pose.theta - avoid->last_pose.theta) : 0.0f;
     avoid->last_pose = pose;
     avoid->has_last_pose = true;
 
@@ -936,6 +949,7 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
             avoid->detour_origin = (Pose){pose.x, pose.y, path->points[nearest].theta};
             avoid->best_lateral_progress_m = 0.0f;
             avoid->best_progress_s = profile->s_m[nearest];
+            avoid->turn_without_progress_rad = 0.0f;
             avoid->detour_origin_valid = true;
         }
         const float yaw_err = fabsf(wrap_angle(path->points[nearest].theta - pose.theta));
@@ -965,9 +979,21 @@ void NavLocalAvoid_Step(NavLocalAvoid *avoid, const NavPath *path,
         const float lateral = fminf(fabsf(s * dx - c * dy), local_cfg.max_rejoin_search_m);
         const bool extending_detour = c * dx + s * dy >= -local_cfg.return_dist_m &&
                                      lateral > avoid->best_lateral_progress_m + 0.10f;
-        if (profile->s_m[nearest] > avoid->best_progress_s + 0.20f ||
-            extending_detour) {
-            avoid->best_progress_s = fmaxf(avoid->best_progress_s, profile->s_m[nearest]);
+        const bool advancing = profile->s_m[nearest] > avoid->best_progress_s + 0.20f;
+        if (advancing) {
+            avoid->best_progress_s = profile->s_m[nearest];
+            avoid->turn_without_progress_rad = 0.0f;
+        } else {
+            avoid->turn_without_progress_rad += yaw_step;
+        }
+        /* 连续转向约 240° 仍无沿路线进展时，及时制动并从停稳后的位姿重新规划。 */
+        if (fabsf(avoid->turn_without_progress_rad) >= 4.2f) {
+            avoid->mode = NAV_AVOID_SCAN;
+            out->mode = NAV_AVOID_SCAN;
+            out->action = NAV_AVOID_ACTION_REPLAN;
+            return;
+        }
+        if (advancing || extending_detour) {
             avoid->best_lateral_progress_m = fmaxf(avoid->best_lateral_progress_m, lateral);
             avoid->stuck_timer_s = 0.0f;
         } else {

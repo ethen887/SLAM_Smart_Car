@@ -285,12 +285,22 @@ static void test_board_slam_adapter(void)
     assert(hypotf(est.x - 0.45f, est.y - 0.0f) < 0.05f);
 
     // 2. 严重打滑 38 cm + 0.22 rad（超出常规 ±24 cm 窗）：连续失配后必须自动扩窗重定位找回真位姿
+    const uint32_t before_relocalization = g_slam_pose_revision;
+    const uint64_t now_us = gpt_get_timestamp_us();
     for (int k = 0; k < 5; ++k) {
         feed_n10_turn(-0.37f, -1.0f, 0.22f, -0.80f, -0.92f, 0.06f);
+        if (k == 2) {
+            assert(g_slam_last_score > 0.65f);
+            assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+        }
     }
     assert(App_BuildMap_GetRobotPose(&est));
     assert(hypotf(est.x - 0.83f, est.y - 0.0f) < 0.06f);
     assert(fabsf(est.theta - 0.22f) < 0.06f);
+    assert(g_slam_pose_revision == before_relocalization + 1U);
+    assert(App_BuildMap_NavigationPoseReliable(now_us, now_us - 1U));
+    assert(!App_BuildMap_NavigationPoseReliable(now_us, now_us));
+    assert(!App_BuildMap_NavigationPoseReliable(now_us + 800000U, 0U));
 
     // 3. 极端绑架态（旋转 1.4 rad 彻底失配，score < 0.25）下切回建图态，严禁把错位扫描叠画进主地图
     App_BuildMap_ResetScanAccum();

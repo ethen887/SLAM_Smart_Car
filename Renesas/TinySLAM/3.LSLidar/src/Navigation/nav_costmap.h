@@ -9,8 +9,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-#define NAV_BODY_RADIUS_M 0.05f /**< 导航碰撞检测使用的车体内切半径。 */
-#define NAV_OBSTACLE_MARGIN_M 0.015f /**< 车体足迹以外的额外软代价膨胀。 */
+#define NAV_BODY_RADIUS_M 0.10f /**< 导航碰撞检测使用的车体内切半径。 */
 
 /** @brief 与 Nav2 Costmap2D 一致的栅格代价值。 */
 enum {

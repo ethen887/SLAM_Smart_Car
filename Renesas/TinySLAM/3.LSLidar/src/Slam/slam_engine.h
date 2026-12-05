@@ -20,6 +20,9 @@ typedef enum {
     SLAM_MODE_NAV_UPDATE = 2    /**< 导航更新模式：冻结定位似然场稳住坐标系，同时实时射线擦旧写新更新主地图。 */
 } SlamMode;
 
+/** @brief 连续失配达到此帧数时，导航须停车等待重新定位。 */
+#define SLAM_NAV_LOST_FRAMES 2U
+
 /** @brief 关键帧数据结构（保存在 SDRAM/外部关键帧池中，用于回环匹配与地图重绘）。 */
 typedef struct {
     uint32_t frame_id; /**< 对应的扫描帧序号。 */

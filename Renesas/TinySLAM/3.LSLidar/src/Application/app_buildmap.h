@@ -31,6 +31,7 @@ extern bool g_build_map_send_raw_rays;     /**< 是否额外发送逐包 16 点�
 extern uint32_t g_build_map_snapshots_sent;/**< 累计成功写入 USB 发送缓冲的地图快照数量。 */
 extern volatile uint32_t g_build_map_obstacle_revision; /**< 导航期主地图占据/空闲状态发生翻转时递增。 */
 extern uint32_t g_slam_scans;              /**< 累计完成的 360° 去畸变扫描帧数。 */
+extern uint32_t g_slam_pose_revision;      /**< 激光重新定位造成显著位姿修正时递增。 */
 extern uint32_t g_slam_keyframes;          /**< 当前 SLAM 关键帧数量。 */
 extern uint32_t g_slam_loop_closures;      /**< 累计成功闭环并重绘地图的次数。 */
 extern float g_slam_last_score;            /**< 最近一次前端扫描匹配得分（0~1）。 */
@@ -107,6 +108,9 @@ void App_BuildMap_BorrowPlanBuffers(BuildMapPlanBuffers *buffers);
  * @note 返回经雷达闭环 map_T_odom 修正后的全局位姿；与导航、视觉共用。
  */
 bool App_BuildMap_GetRobotPose(Pose *pose);
+
+/** @brief 导航位姿可信；若 confirmed_after_us 非零，另要求该时刻后的激光匹配已被采纳。 */
+bool App_BuildMap_NavigationPoseReliable(uint64_t now_us, uint64_t confirmed_after_us);
 
 /**
  * @brief 雷达点包完成坐标转换并匹配后的只读观察回调原型（供局部动态避障复用点云）。
