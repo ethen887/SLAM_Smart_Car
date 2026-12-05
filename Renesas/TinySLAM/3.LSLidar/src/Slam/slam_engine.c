@@ -252,12 +252,21 @@ void Slam_Reset(SlamEngine *engine)
     engine->nav_has_relocation_candidate = false;
     reset_recovery_sweep(engine);
     engine->pending_count = 0U;
+    engine->pending_overflow = false;
     memset(&engine->stats, 0, sizeof(engine->stats));
 }
 
 void Slam_SetMode(SlamEngine *engine, SlamMode mode)
 {
     if (!engine) return;
+    if (mode != SLAM_MODE_MAPPING && engine->mode == SLAM_MODE_MAPPING) {
+        /* 离开建图态时作废尚未提交的旧后端结果，防止后续切回建图时把旧地图覆盖上来。 */
+        engine->backend_ready_to_commit = false;
+        engine->has_pending_loop_edge = false;
+        engine->has_loop_verify = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
+    }
     if (mode == SLAM_MODE_MAPPING && engine->mode != SLAM_MODE_MAPPING && engine->front_grid_stale) {
         SlamMatcherGrid_BuildFromMap(&engine->front_grid, &engine->front_map, 0.0f);
         engine->front_grid_stale = false;
@@ -282,6 +291,14 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
 {
     if (!engine || !scan || scan->ray_count == 0U || !Slam_PoseFinite(scan->odom_pose)) {
         return false;
+    }
+
+    // 安全吸收后台轻量回环（未触发全图重绘）产出的闭环约束边，保持 ws.edges 仅由前台写入
+    if (!engine->backend_busy && !engine->backend_ready_to_commit && engine->has_pending_loop_edge) {
+        if (engine->edge_count < engine->ws.max_edges) {
+            engine->ws.edges[engine->edge_count++] = engine->pending_loop_edge;
+        }
+        engine->has_pending_loop_edge = false;
     }
 
     const Pose prev_pose = engine->last_pose;
@@ -497,10 +514,18 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                                      min_x, min_y, max_x, max_y);
     }
 
-    // 若后台正在异步优化，则暂存本帧供提交后补画
-    if (engine->backend_busy && engine->ws.pending_scans &&
-        engine->pending_count < engine->ws.max_pending_scans) {
-        engine->ws.pending_scans[engine->pending_count++] = *scan;
+    // 若后台正在异步优化，则暂存本帧及其前台精修位姿供提交后增量补画
+    if (engine->backend_busy && engine->ws.pending_scans) {
+        if (engine->pending_count < engine->ws.max_pending_scans) {
+            uint16_t p_idx = engine->pending_count++;
+            engine->ws.pending_scans[p_idx] = *scan;
+            if (p_idx < SLAM_ENGINE_PENDING_META_CAP) {
+                engine->pending_poses[p_idx] = corrected;
+                engine->pending_frames[p_idx] = engine->stats.scans_processed;
+            }
+        } else {
+            engine->pending_overflow = true;
+        }
     }
 
     // 关键帧判定：首帧或位移/转角达到阈值
@@ -553,6 +578,11 @@ bool Slam_BackendStep(SlamEngine *engine)
         return false;
     }
 
+    // 先开启增量帧录制再快照边数与关键帧数，避免快照到 backend_busy 置位之间漏录增量帧
+    engine->pending_count = 0U;
+    engine->pending_overflow = false;
+    engine->backend_busy = true;
+
     // 先快照边数再快照关键帧数，保证 opt_edges 引用的节点都在 n_kf 范围内
     uint16_t n_edges = engine->edge_count;
     uint16_t n_kf = engine->kf_count;
@@ -562,6 +592,9 @@ bool Slam_BackendStep(SlamEngine *engine)
     // 冷却期内跳过，避免连续每帧都重复全图重绘
     if (engine->stats.loop_closures > 0U &&
         curr_idx < engine->last_loop_kf + engine->cfg.loop_cooldown_kfs) {
+        engine->backend_busy = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
         return false;
     }
 
@@ -581,10 +614,12 @@ bool Slam_BackendStep(SlamEngine *engine)
     }
     if (best_cand < 0 || n_edges >= engine->ws.max_edges) {
         engine->has_loop_verify = false;
+        engine->backend_busy = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
         return false;
     }
 
-    engine->backend_busy = true;
     engine->stats.loop_candidates++;
 
     // 用候选节点前后局部链拼出干净的局部参考子图（Karto 思路）
@@ -626,10 +661,12 @@ bool Slam_BackendStep(SlamEngine *engine)
         engine->has_loop_verify = false;
         engine->backend_busy = false;
         engine->pending_count = 0U;
+        engine->pending_overflow = false;
         return false;
     }
 
-    // 过滤极端误匹配，并对中等以上修正要求相邻关键帧复核，防止重复走廊造成高分误回环。
+    // 过滤极端误匹配；对微小死区误差仅记录轻量回环边、不触发全图重绘与换图抖动；
+    // 对会触发全图重绘的显著回环一律要求连续两帧一致性复核，防止相似走廊单帧误回环。
     Pose corr = Slam_PoseRelative(curr_kf->pose, loop_match.pose);
     const float corr_d = hypotf(corr.x, corr.y);
     const float corr_th = fabsf(corr.theta);
@@ -637,10 +674,32 @@ bool Slam_BackendStep(SlamEngine *engine)
         engine->has_loop_verify = false;
         engine->backend_busy = false;
         engine->pending_count = 0U;
+        engine->pending_overflow = false;
         return false;
     }
-    bool large_jump = (corr_d > 0.12f) || (corr_th > 0.10f);
-    if (large_jump) {
+
+    SlamGraphEdge loop_edge;
+    loop_edge.from = (uint16_t)best_cand;
+    loop_edge.to = curr_idx;
+    loop_edge.measurement = Slam_PoseRelative(engine->ws.keyframes[best_cand].pose, loop_match.pose);
+    loop_edge.info_xy = engine->cfg.loop_info_xy;
+    loop_edge.info_theta = engine->cfg.loop_info_theta;
+    loop_edge.is_loop = 1U;
+
+    if (corr_d < 0.08f && corr_th < 0.05f) {
+        engine->has_loop_verify = false;
+        if (!engine->has_pending_loop_edge) {
+            engine->pending_loop_edge = loop_edge;
+            engine->has_pending_loop_edge = true;
+        }
+        engine->last_loop_kf = curr_idx;
+        engine->stats.loop_closures++;
+        engine->backend_busy = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
+        return false;
+    }
+    {
         Pose predicted = Slam_PoseCompose(engine->loop_verify_transform, curr_kf->pose);
         int history_delta = best_cand - (int)engine->loop_verify_history_kf;
         bool consistent = engine->has_loop_verify &&
@@ -657,6 +716,7 @@ bool Slam_BackendStep(SlamEngine *engine)
             engine->loop_verify_transform = Slam_ComputeMapToOdom(loop_match.pose, curr_kf->pose);
             engine->backend_busy = false;
             engine->pending_count = 0U;
+            engine->pending_overflow = false;
             return false;
         }
     }
@@ -666,13 +726,6 @@ bool Slam_BackendStep(SlamEngine *engine)
     if (n_edges > 0U) {
         memcpy(engine->ws.opt_edges, engine->ws.edges, (size_t)n_edges * sizeof(SlamGraphEdge));
     }
-    SlamGraphEdge loop_edge;
-    loop_edge.from = (uint16_t)best_cand;
-    loop_edge.to = curr_idx;
-    loop_edge.measurement = Slam_PoseRelative(engine->ws.keyframes[best_cand].pose, loop_match.pose);
-    loop_edge.info_xy = engine->cfg.loop_info_xy;
-    loop_edge.info_theta = engine->cfg.loop_info_theta;
-    loop_edge.is_loop = 1U;
     engine->ws.opt_edges[n_edges] = loop_edge;
 
     for (uint16_t i = 0; i < n_kf; ++i) engine->ws.opt_poses[i] = engine->ws.keyframes[i].pose;
@@ -681,6 +734,31 @@ bool Slam_BackendStep(SlamEngine *engine)
                                 &engine->ws.graph_ws, NULL)) {
         engine->backend_busy = false;
         engine->pending_count = 0U;
+        engine->pending_overflow = false;
+        return false;
+    }
+
+    // 若图优化后的全轨迹最大修正量仍处于死区内，仅提交回环边，跳过无意义的清空重绘与换图
+    float max_opt_dxy = 0.0f;
+    float max_opt_dth = 0.0f;
+    for (uint16_t i = 0; i < n_kf; ++i) {
+        float dxy = hypotf(engine->ws.opt_poses[i].x - engine->ws.keyframes[i].pose.x,
+                           engine->ws.opt_poses[i].y - engine->ws.keyframes[i].pose.y);
+        float dth = fabsf(Slam_NormalizeAngle(engine->ws.opt_poses[i].theta -
+                                              engine->ws.keyframes[i].pose.theta));
+        if (dxy > max_opt_dxy) max_opt_dxy = dxy;
+        if (dth > max_opt_dth) max_opt_dth = dth;
+    }
+    if (max_opt_dxy < 0.06f && max_opt_dth < 0.04f) {
+        if (!engine->has_pending_loop_edge) {
+            engine->pending_loop_edge = loop_edge;
+            engine->has_pending_loop_edge = true;
+        }
+        engine->last_loop_kf = curr_idx;
+        engine->stats.loop_closures++;
+        engine->backend_busy = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
         return false;
     }
 
@@ -691,6 +769,13 @@ bool Slam_BackendStep(SlamEngine *engine)
                              &engine->ws.keyframes[i].scan, (uint32_t)(i + 1U),
                              engine->ws.back_rays,
                              NULL, NULL, NULL, NULL);
+    }
+
+    if (engine->mode != SLAM_MODE_MAPPING) {
+        engine->backend_busy = false;
+        engine->pending_count = 0U;
+        engine->pending_overflow = false;
+        return false;
     }
 
     engine->pending_loop_edge = loop_edge;
@@ -713,41 +798,68 @@ bool Slam_CommitBackend(SlamEngine *engine)
     engine->back_map.cells = tmp_cells;
     if (engine->ws.on_map_swap) engine->ws.on_map_swap();
 
-    // 2. 提交回环边并写回优化后的关键帧位姿、立即刷新 map_T_odom
+    // 2. 提交回环边并按相对增量 loop_delta 同步更新 map_T_odom、后续关键帧与当前位姿，
+    //    绝不用旧关键帧 odom_pose 覆写 map_T_odom（避免丢失后台耗时期间的前台纠偏导致位姿倒带跳变）。
     if (engine->has_pending_loop_edge && engine->edge_count < engine->ws.max_edges) {
         engine->ws.edges[engine->edge_count++] = engine->pending_loop_edge;
     }
     engine->has_pending_loop_edge = false;
 
     uint16_t n_opt = engine->backend_kf_snapshot;
+    Pose loop_delta = {0.0f, 0.0f, 0.0f};
+    uint32_t last_opt_frame = 0U;
+    if (n_opt > 0U && n_opt <= engine->kf_count) {
+        const Pose old_last_pose = engine->ws.keyframes[n_opt - 1U].pose;
+        const Pose new_last_pose = engine->ws.opt_poses[n_opt - 1U];
+        last_opt_frame = engine->ws.keyframes[n_opt - 1U].frame_id;
+        loop_delta = Slam_ComputeMapToOdom(new_last_pose, old_last_pose);
+    }
+
     for (uint16_t i = 0; i < n_opt && i < engine->kf_count; ++i) {
         engine->ws.keyframes[i].pose = engine->ws.opt_poses[i];
     }
-    if (n_opt > 0U) {
-        const SlamKeyframe *last = &engine->ws.keyframes[n_opt - 1U];
-        engine->map_to_odom = Slam_ComputeMapToOdom(last->pose, last->odom_pose);
-        // 若后台运行期间前台新增了关键帧，按最新 map_T_odom 同步修正其位姿
+    if (n_opt > 0U && n_opt <= engine->kf_count) {
+        engine->map_to_odom = Slam_PoseCompose(loop_delta, engine->map_to_odom);
+        engine->last_pose = Slam_PoseCompose(loop_delta, engine->last_pose);
+        // 若后台运行期间前台新增了关键帧，直接左乘 loop_delta 保留其前台扫描匹配精度
         for (uint16_t i = n_opt; i < engine->kf_count; ++i) {
             engine->ws.keyframes[i].pose =
-                Slam_ApplyMapToOdom(engine->map_to_odom, engine->ws.keyframes[i].odom_pose);
+                Slam_PoseCompose(loop_delta, engine->ws.keyframes[i].pose);
         }
         engine->last_kf_pose = engine->ws.keyframes[engine->kf_count - 1U].pose;
     }
 
-    // 3. 补画后台优化期间新到达的增量扫描帧
+    // 3. 补画后台优化期间新到达的增量扫描帧（基于前台精修位姿左乘 loop_delta）
     for (uint16_t i = 0; i < engine->pending_count; ++i) {
         const SlamScan *ps = &engine->ws.pending_scans[i];
-        Pose p = Slam_ApplyMapToOdom(engine->map_to_odom, ps->odom_pose);
+        Pose p;
+        if (i < SLAM_ENGINE_PENDING_META_CAP) {
+            if (engine->pending_frames[i] <= last_opt_frame) {
+                continue;
+            }
+            p = Slam_PoseCompose(loop_delta, engine->pending_poses[i]);
+        } else {
+            p = Slam_ApplyMapToOdom(engine->map_to_odom, ps->odom_pose);
+        }
         insert_scan_into_map(&engine->front_map, p, ps, engine->stats.scans_processed,
                              engine->ws.front_rays,
                              NULL, NULL, NULL, NULL);
-        engine->last_pose = p;
+    }
+    // 若极端情况下 pending_scans 溢出，用后台期间新增的关键帧兜底补画，避免新探索区域缺失
+    if (engine->pending_overflow && n_opt > 0U && n_opt < engine->kf_count) {
+        for (uint16_t i = n_opt; i < engine->kf_count; ++i) {
+            insert_scan_into_map(&engine->front_map, engine->ws.keyframes[i].pose,
+                                 &engine->ws.keyframes[i].scan, engine->stats.scans_processed,
+                                 engine->ws.front_rays,
+                                 NULL, NULL, NULL, NULL);
+        }
     }
 
     // 4. 按重绘后的 Front Map 重建似然查找表
     SlamMatcherGrid_BuildFromMap(&engine->front_grid, &engine->front_map, 0.0f);
 
     engine->pending_count = 0U;
+    engine->pending_overflow = false;
     engine->backend_busy = false;
     engine->backend_ready_to_commit = false;
     return true;

@@ -78,6 +78,66 @@ class TestSlamSimulation(unittest.TestCase):
         self.assertIsNotNone(stats)
         self.assertGreaterEqual(stats['loop_closures'], 1)
 
+    def test_continuous_full_speed_no_map_jump_frame(self):
+        """小车以满速（1.05 m/s, 2.20 rad/s, 10 Hz 雷达）连续多圈跑图，验证不会出现单帧地图/位姿跳变。"""
+        scene = json.loads((ROOT / 'Demo' / '一次复杂路径的尝试.json').read_text(encoding='utf8'))
+        scene['closed'] = True
+        scene['linear_speed'] = 1.05
+        scene['angular_speed'] = 2.20
+        scene['dt'] = 0.02
+        scene['lidar']['frequency'] = 10.0
+        scene['odom'] = {'scale': 1.08, 'heading_bias': 0.05, 'noise': 0.005}
+        scene['map'].update({'width': 150, 'height': 150, 'resolution': 0.04,
+                             'origin_x': -3.0, 'origin_y': -3.0})
+        scene['slam'] = True
+        scene['slam_loop_closure'] = True
+
+        sim = Simulation(scene, self.lib)
+        # 持续全速跑 1800 个 20ms 步（36 秒、约 35+ 米、多圈闭环、360 帧完整 10Hz 扫描）
+        for _ in range(1800):
+            sim.step()
+
+        history = sim.history
+        stats = history[-1]['slam_stats']
+        sim.grid.close()
+
+        self.assertGreaterEqual(len(history), 300)
+        self.assertGreaterEqual(stats['loop_closures'], 1)
+
+        # 逐帧检查：跳过前 10 帧建图起步期，统计单帧地图突变与位姿跳变
+        max_pose_jump = 0.0
+        max_cell_removed = 0
+        max_cell_delta = 0
+        errs = []
+        prev_occ = None
+        for idx, h in enumerate(history):
+            errs.append(math.hypot(h['estimate'][0] - h['real'][0], h['estimate'][1] - h['real'][1]))
+            occ = (h['grid']['seen'] > 0) & (h['grid']['log'] > 0.0)
+            if idx >= 10 and prev_occ is not None:
+                added = int(np.count_nonzero(occ & ~prev_occ))
+                removed = int(np.count_nonzero(~occ & prev_occ))
+                if removed > max_cell_removed:
+                    max_cell_removed = removed
+                if added + removed > max_cell_delta:
+                    max_cell_delta = added + removed
+                prev_h = history[idx - 1]
+                est_step = math.hypot(h['estimate'][0] - prev_h['estimate'][0],
+                                      h['estimate'][1] - prev_h['estimate'][1])
+                real_step = math.hypot(h['real'][0] - prev_h['real'][0],
+                                       h['real'][1] - prev_h['real'][1])
+                jump = abs(est_step - real_step)
+                if jump > max_pose_jump:
+                    max_pose_jump = jump
+            prev_occ = occ
+
+        rmse = math.sqrt(sum(e * e for e in errs) / len(errs))
+        self.assertLess(rmse, 0.05, f'全速跑图 RMSE 过高: {rmse:.4f}m')
+        self.assertLess(max_pose_jump, 0.06, f'检测到单帧位姿跳变: {max_pose_jump:.4f}m')
+        self.assertLess(max_cell_removed, 40, f'检测到单帧地图大片擦除跳变: removed={max_cell_removed}')
+        self.assertLess(max_cell_delta, 120, f'检测到单帧地图突变: delta={max_cell_delta}')
+        self.assertEqual(stats['map_regenerations'], 0,
+                         f'前端已稳定对齐却发生了无意义全图重绘: {stats["map_regenerations"]}')
+
     def test_real_n10_capture_replay(self):
         """使用实车采集的 N10 16 点包流验证 360° 拼帧与真实噪声下的匹配稳定性。"""
         csv_path = ROOT / 'out' / 'lidar_capture' / '20261123_182112_dy9py9ki' / 'lidar_points.csv'

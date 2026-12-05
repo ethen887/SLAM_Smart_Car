@@ -111,8 +111,8 @@ SLAM_API SlamDemoSession *slam_demo_create(const MapConfig *map_cfg, int max_key
     s->ws.graph_ws.pcg_ap = (float *)calloc((size_t)max_kf * 3U, sizeof(float));
     s->ws.graph_ws.trial_poses = (Pose *)calloc(max_kf, sizeof(Pose));
 
-    s->ws.max_pending_scans = 16U;
-    s->ws.pending_scans = (SlamScan *)calloc(16U, sizeof(SlamScan));
+    s->ws.max_pending_scans = 64U;
+    s->ws.pending_scans = (SlamScan *)calloc(64U, sizeof(SlamScan));
     s->ws.front_rays = (Ray *)calloc(SLAM_MAX_SCAN_POINTS, sizeof(Ray));
     s->ws.back_rays = (Ray *)calloc(SLAM_MAX_SCAN_POINTS, sizeof(Ray));
 
