@@ -72,6 +72,37 @@ class RealStreamTest(unittest.TestCase):
         self.assertEqual([row['navigation_error'] for row in rows], ['15', '15'])
         self.assertEqual(crc16(b''), 0xffff)
 
+    def test_relocalization_trace_preserves_rejected_candidate(self):
+        base = struct.pack('<2sBBIQIII8f', b'D\x02', 1, 2, 17, 250000, 12, 0, 3,
+                           3.0, -2.5, 0.0, 3.0, -2.5, 0.0, 0.765, 0.875)
+        trace = struct.pack('<8fBBHB3x', 3.25, -2.5, 0.375, 0.5, 0.625, 0.75,
+                            float('nan'), float('nan'), 2, 13, 0xffff, 0)
+        body = struct.pack('<H', len(base + trace)) + base + trace
+        wire = b'\xa5\x5a' + body + struct.pack('<H', crc16(body))
+        parser = StreamParser()
+        self.assertEqual(parser.feed(wire[:65]), [])
+        trace_frames = parser.feed(wire[65:] + packet(99))
+        self.assertEqual(trace_frames[1][0], 99)
+        self.assertEqual(parser.bad, 0)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'slam.csv'
+            log = SlamDiagnosticLog(path)
+            try:
+                log.record(trace_frames[0])
+            finally:
+                log.close()
+            with path.open(encoding='utf-8', newline='') as stream:
+                row = next(csv.DictReader(stream))
+        self.assertEqual(row['match_result'], 'fallback')
+        self.assertEqual(row['match_stage'], 'near_confirm')
+        self.assertEqual(row['match_decision'], 'confirmation_yaw_mismatch')
+        self.assertEqual([row[k] for k in ('candidate_x_m', 'candidate_y_m', 'candidate_yaw_rad')],
+                         ['3.25', '-2.5', '0.375'])
+        self.assertEqual(row['after_yaw_rad'], '0.0')
+        self.assertEqual(row['ray_score'], '0.75')
+        self.assertEqual(row['sweep_slot'], '')
+        self.assertEqual(row['sweep_best_score'], '')
+
     def test_reader_keeps_latest_map_and_heartbeat_without_gui_tick(self):
         window = RealMappingWindow.__new__(RealMappingWindow)
         window.stop = threading.Event(); window.write_lock = threading.Lock()

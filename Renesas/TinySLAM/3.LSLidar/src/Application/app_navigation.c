@@ -26,8 +26,9 @@
 #define CLEARANCE_STEP_M 0.02f /**< 视觉防撞测距的采样步长，单位为米。 */
 #define TURN_PROGRESS_M 0.30f /**< 低位移绕圈监控的累计转向重置距离。 */
 #define TURN_LIMIT_RAD 3.8f /**< 允许正常掉头，持续低位移旋转则停车重规划。 */
-#define FIX_GRACE_US 450000U /**< 短时失配仅在绝对定位仍新鲜时沿已知路段低速过渡。 */
-#define FIX_GRACE_V_MPS 0.50f
+#define FIX_GRACE_US 1100000U /**< 自最后一次地图定位确认起允许低速绕行的最长时间。 */
+#define FIX_GRACE_V_MPS 0.35f
+#define FIX_GRACE_W_RPS 1.00f
 
 volatile NavigationState g_navigation_state;
 volatile NavigationError g_navigation_error;
@@ -46,7 +47,7 @@ static uint64_t last_obstacle_plan_at;
 static uint32_t replan_clearance_revision;
 static uint32_t tracking_pose_revision;
 static uint64_t goal_confirm_after_us;
-static bool recovering_obstacle, replan_after_stop;
+static bool recovering_obstacle, replan_after_stop, recovery_can_coast;
 static bool brake_sent, replay_path, preview_sent;
 static bool status_pending;
 static uint8_t drive_frame[18]; /**< 串口发送完成前由底盘 UART 独占。 */
@@ -156,6 +157,13 @@ static bool lidar_is_fresh(uint64_t now)
            (uint32_t)(now / 1000ULL) - g_nav_local_map.last_lidar_update_ms < LIDAR_STALE_MS;
 }
 
+static bool can_coast(uint64_t now)
+{
+    return g_nav_dynamic_avoid_enabled && g_nav_path.count > 0 &&
+           g_nav_profile.count == g_nav_path.count && lidar_is_fresh(now) &&
+           App_BuildMap_NavigationFixRecent(now, FIX_GRACE_US);
+}
+
 static uint32_t combined_map_revision(void)
 {
     return g_nav_local_map.clearance_revision + g_build_map_obstacle_revision;
@@ -191,6 +199,7 @@ static void halt(NavigationState state, NavigationError error)
 static void enter_recovery(NavigationError reason)
 {
     replan_after_stop = reason == NAV_LOCALIZATION_UNCERTAIN || reason == NAV_TURN_STALLED;
+    recovery_can_coast = reason == NAV_OBSTACLE || reason == NAV_NO_ROUTE;
     goal_confirm_after_us = 0U;
     recovering_obstacle = g_nav_dynamic_avoid_enabled && (local_avoid.route_replan || reason == NAV_OBSTACLE ||
                                                           reason == NAV_NO_ROUTE || reason == NAV_TURN_STALLED);
@@ -322,7 +331,9 @@ void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms)
         enter_recovery(NAV_NO_POSE);
         return;
     }
-    if (!App_BuildMap_NavigationPoseReliable(gpt_get_timestamp_us(), 0U)) {
+    const uint64_t now = gpt_get_timestamp_us();
+    const bool located = App_BuildMap_NavigationPoseReliable(now, 0U);
+    if (!located && !can_coast(now)) {
         enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
         return;
     }
@@ -335,7 +346,7 @@ void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms)
     NavTracker_Reset(&tracker);
     NavLocalAvoid_Reset(&local_avoid);
     g_navigation_avoid_mode = 0U;
-    App_NavigationPlan_SyncLocalMap(pose, (uint32_t)(gpt_get_timestamp_us() / 1000ULL), true);
+    App_NavigationPlan_SyncLocalMap(pose, (uint32_t)(now / 1000ULL), true);
     if (App_NavigationPlan_QueryFusedCost(pose.x, pose.y) < NAV_COST_INSCRIBED) {
         NavLocalAvoid_RecordSafePose(&local_avoid, pose);
     }
@@ -344,7 +355,7 @@ void App_Navigation_OnRemoteStart(uint32_t press_id, uint32_t timestamp_ms)
     tracking_pose_revision = g_slam_pose_revision;
     goal_confirm_after_us = 0U;
     g_navigation_state = NAV_RUNNING;
-    g_navigation_error = NAV_OK;
+    g_navigation_error = located ? NAV_OK : NAV_LOCALIZATION_COASTING;
     status();
 }
 
@@ -367,8 +378,11 @@ static NavTrackClearance check_known_segment(float x0, float y0, float x1, float
 
 static uint8_t query_avoid_cost(float x, float y, void *ctx)
 {
-    (void)ctx;
-    const uint8_t cost = App_NavigationPlan_QueryFusedCost(x, y);
+    const bool known_only = ctx && *(const bool *)ctx;
+    bool local = true;
+    const uint8_t cost = known_only ? NavLocalMap_GetFusedCost(&g_nav_local_map, x, y, &local)
+                                    : App_NavigationPlan_QueryFusedCost(x, y);
+    if (!local) return NAV_COST_UNKNOWN;
     if (cost >= NAV_COST_INSCRIBED) return cost;
 
     const Map *map = &g_build_map;
@@ -378,7 +392,9 @@ static uint8_t query_avoid_cost(float x, float y, void *ctx)
         return NAV_COST_UNKNOWN;
     }
     const Cell *cell = &map->cells[(int)gy * map->c.width + (int)gx];
-    if (!cell->observed || !isfinite(cell->log_odds)) return NAV_AVOID_COST_UNOBSERVED;
+    if (!cell->observed || !isfinite(cell->log_odds)) {
+        return known_only ? NAV_COST_UNKNOWN : NAV_AVOID_COST_UNOBSERVED;
+    }
     return cost < NAV_AVOID_COST_UNOBSERVED ? cost : NAV_AVOID_COST_UNOBSERVED - 1U;
 }
 
@@ -407,7 +423,7 @@ static NavPlanResult replan_active_route(void)
     return result;
 }
 
-static void resume_navigation(Pose pose)
+static void resume_navigation(Pose pose, NavigationError reason)
 {
     NavTracker_Reset(&tracker);
     NavLocalAvoid_Reset(&local_avoid);
@@ -420,7 +436,7 @@ static void resume_navigation(Pose pose)
     g_navigation_avoid_mode = NAV_AVOID_PASS_THROUGH;
     last_drive = 0U;
     g_navigation_state = NAV_RUNNING;
-    g_navigation_error = NAV_OK;
+    g_navigation_error = reason;
     status();
 }
 
@@ -448,7 +464,7 @@ static bool resume_clear_route(Pose pose)
     if (out.status != NAV_TRACK_DRIVE || probe.rotating_to_path || out.v <= 0.0f) return false;
 
     target = probe_target;
-    resume_navigation(pose);
+    resume_navigation(pose, NAV_OK);
     return true;
 }
 
@@ -473,7 +489,7 @@ static unsigned find_resume_target(Pose pose, unsigned current_target)
     return best;
 }
 
-/** @brief 制动观察，确认位姿与速度恢复后直接沿原路径续行；仅无路径或起步偏移时才做初始规划。 */
+/** @brief 停稳并确认反馈后恢复任务，原路线仍受阻时从当前位置绕路。 */
 static void recover_if_stopped(uint64_t now)
 {
     if (!drive(2, 0.0f, 0.0f)) {
@@ -499,6 +515,7 @@ static void recover_if_stopped(uint64_t now)
         tracking_pose_revision = g_slam_pose_revision;
         App_NavigationPlan_ClearLocalDynamic();
         replan_after_stop = true;
+        recovery_can_coast = false;
     }
     if (located && g_nav_dynamic_avoid_enabled) App_NavigationPlan_SyncLocalMap(pose, (uint32_t)(now / 1000ULL), false);
     if (motion.sample_us < recovery_brake_at || fabsf(motion.linear_mps) > 0.04f ||
@@ -517,6 +534,10 @@ static void recover_if_stopped(uint64_t now)
         return;
     }
     if (!located || (replan_after_stop && !App_BuildMap_NavigationPoseReliable(now, recovery_still_since))) {
+        if (!located && recovery_can_coast && can_coast(now)) {
+            resume_navigation(pose, NAV_LOCALIZATION_COASTING);
+            return;
+        }
         set_recovery_reason(NAV_LOCALIZATION_UNCERTAIN);
         return;
     }
@@ -533,11 +554,12 @@ static void recover_if_stopped(uint64_t now)
         if (!replan_after_stop && resume_clear_route(pose)) return;
     }
 
-    /* 普通反馈恢复沿用原路径；失定位或绕圈停车后才以校验位姿重新规划。 */
-    if (!replan_after_stop && g_nav_path.count > 0 && g_nav_profile.count == g_nav_path.count) {
+    /* 普通反馈恢复可以沿用原路径，障碍恢复须先通过上面的清障检查。 */
+    if (!recovering_obstacle && !replan_after_stop &&
+        g_nav_path.count > 0 && g_nav_profile.count == g_nav_path.count) {
         target = find_resume_target(pose, target);
         sync_tracker_config();
-        resume_navigation(pose);
+        resume_navigation(pose, NAV_OK);
         return;
     }
 
@@ -554,18 +576,16 @@ static void recover_if_stopped(uint64_t now)
         return;
     }
     sync_tracker_config();
-    resume_navigation(pose);
+    resume_navigation(pose, NAV_OK);
 }
 
 /** @brief 执行局部避障动作；只有停稳并确认定位后才能替换原路径。 */
-static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, const OdomMotion *motion, uint64_t now)
+static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, const OdomMotion *motion,
+                                uint64_t now, bool coasting)
 {
     g_navigation_avoid_mode = (uint8_t)avoid_out->mode;
     if (avoid_out->action == NAV_AVOID_ACTION_DRIVE) {
-        if (g_navigation_error != NAV_OK) {
-            g_navigation_error = NAV_OK;
-            status();
-        }
+        set_recovery_reason(coasting ? NAV_LOCALIZATION_COASTING : NAV_OK);
         tracker.last_v = (avoid_out->v > 0.0f) ? avoid_out->v : 0.0f;
         tracker.last_w = (avoid_out->v >= 0.0f) ? avoid_out->w : 0.0f;
         tracker.rotating_to_path = false;
@@ -590,6 +610,10 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, cons
         }
         NavTracker_Reset(&tracker);
         g_navigation_cmd_v = g_navigation_cmd_w = g_navigation_profile_v = 0.0f;
+        if (coasting) {
+            set_recovery_reason(NAV_LOCALIZATION_COASTING);
+            return;
+        }
         if (local_avoid.mode == NAV_AVOID_SCAN) {
             if (route_replan_brake_at == 0U) route_replan_brake_at = tx_started;
             if (!lidar_is_fresh(now)) {
@@ -602,7 +626,9 @@ static void handle_avoid_output(const NavAvoidOutput *avoid_out, Pose pose, cons
             /* 里程计必须覆盖实际发出制动后的确认窗口。 */
             const uint64_t settle_us = (uint64_t)lroundf(settle_s * 1e6f);
             if (motion->sample_us < route_replan_brake_at + settle_us) return;
-            if (local_avoid.scan_timer_s >= settle_s && resume_clear_route(pose)) return;
+            if (local_avoid.scan_timer_s < settle_s) return;
+            if (resume_clear_route(pose)) return;
+            if (local_avoid.route_replan) enter_recovery(NAV_OBSTACLE);
         }
         return;
     }
@@ -639,9 +665,8 @@ static void follow(float dt, uint64_t now)
         enter_recovery(feedback);
         return;
     }
-    const bool coasting = !App_BuildMap_NavigationPoseReliable(now, 0U);
-    if (coasting && (local_avoid.mode != NAV_AVOID_PASS_THROUGH || !lidar_is_fresh(now) ||
-                     !App_BuildMap_NavigationFixRecent(now, FIX_GRACE_US))) {
+    bool coasting = !App_BuildMap_NavigationPoseReliable(now, 0U);
+    if (coasting && !can_coast(now)) {
         enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
         return;
     }
@@ -653,6 +678,16 @@ static void follow(float dt, uint64_t now)
     const uint32_t now_ms = (uint32_t)(now / 1000ULL);
     if (g_nav_dynamic_avoid_enabled) {
         App_NavigationPlan_SyncLocalMap(pose, now_ms, false);
+        if (coasting && query_avoid_cost(pose.x, pose.y, &coasting) >= NAV_COST_INSCRIBED) {
+            enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
+            return;
+        }
+        if (local_avoid.mode == NAV_AVOID_SCAN && !lidar_is_fresh(now)) {
+            /* 动态障碍随时间衰减，重扫阶段仍需新观测才能确认原路已清空。 */
+            const NavAvoidOutput wait = {.action = NAV_AVOID_ACTION_BRAKE, .mode = NAV_AVOID_SCAN};
+            handle_avoid_output(&wait, pose, &motion, now, false);
+            return;
+        }
     }
 
     NavTrackerConfig active_cfg = tracker_cfg;
@@ -665,18 +700,33 @@ static void follow(float dt, uint64_t now)
                             (float)(LIDAR_STALE_MS - LIDAR_SLOWDOWN_START_MS);
         active_cfg.max_linear_vel_mps -= ratio * fmaxf(0.0f, active_cfg.max_linear_vel_mps - 0.65f);
     }
-    if (coasting) active_cfg.max_linear_vel_mps = fminf(active_cfg.max_linear_vel_mps, FIX_GRACE_V_MPS);
+    NavLocalAvoidConfig avoid_cfg = local_avoid_cfg;
+    if (coasting) {
+        active_cfg.max_linear_vel_mps = fminf(active_cfg.max_linear_vel_mps, FIX_GRACE_V_MPS);
+        active_cfg.max_angular_vel_rps = fminf(active_cfg.max_angular_vel_rps, FIX_GRACE_W_RPS);
+        avoid_cfg.avoid_max_linear_mps = fminf(avoid_cfg.avoid_max_linear_mps, active_cfg.max_linear_vel_mps);
+        avoid_cfg.avoid_min_linear_mps = fminf(avoid_cfg.avoid_min_linear_mps, avoid_cfg.avoid_max_linear_mps);
+        avoid_cfg.max_angular_vel_rps = active_cfg.max_angular_vel_rps;
+        avoid_cfg.prefer_local_detour = true;
+        if (fabsf(measured_v) > FIX_GRACE_V_MPS + 0.05f || fabsf(motion.angular_rps) > FIX_GRACE_W_RPS + 0.20f) {
+            const NavAvoidOutput wait = {.action = NAV_AVOID_ACTION_BRAKE, .mode = local_avoid.mode};
+            handle_avoid_output(&wait, pose, &motion, now, true);
+            return;
+        }
+    }
 
     NavTracker next_tracker = tracker;
     unsigned next_target = target;
     NavTrackOutput out;
     NavTracker_Step(&next_tracker, &g_nav_path, &g_nav_profile, pose, measured_v, dt, &next_target,
                     coasting ? check_known_segment : check_nav_segment, NULL, &active_cfg, &out);
-    if (coasting && (out.status != NAV_TRACK_DRIVE || out.v <= 0.0f || next_tracker.rotating_to_path ||
-                     fabsf(out.w) > 0.80f)) {
+    if (coasting && (out.status == NAV_TRACK_GOAL_REACHED || out.status == NAV_TRACK_OUTSIDE)) {
         enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
         return;
     }
+    const bool tracker_blocked = out.status == NAV_TRACK_BLOCKED ||
+                                 (coasting && (out.status != NAV_TRACK_DRIVE || out.v <= 0.0f ||
+                                               next_tracker.rotating_to_path));
     if (out.status != NAV_TRACK_GOAL_REACHED) goal_confirm_after_us = 0U;
 
     /* 正常行驶严格沿初始规划路径直通；仅当被障碍挡住走不过去时启用局部动态避障。 */
@@ -688,19 +738,24 @@ static void follow(float dt, uint64_t now)
         if (was_scanning && lidar_is_fresh(now) && new_clearance_evidence() &&
             now - last_obstacle_plan_at >= CLEARANCE_RETRY_US) local_avoid.replan_cooldown_timer_s = 0.0f;
         NavLocalAvoid_Step(&local_avoid, &g_nav_path, &g_nav_profile, pose,
-                           tracker.last_v, tracker.last_w, measured_v, dt, out.status == NAV_TRACK_BLOCKED,
-                           &target, query_avoid_cost, NULL,
-                           &local_avoid_cfg, &avoid_out);
+                           tracker.last_v, tracker.last_w, measured_v, dt, tracker_blocked,
+                           &target, query_avoid_cost, &coasting,
+                           &avoid_cfg, &avoid_out);
         if (!was_scanning && local_avoid.mode == NAV_AVOID_SCAN) note_obstacle_search(now);
         g_navigation_avoid_mode = (uint8_t)local_avoid.mode;
         if (avoid_out.action != NAV_AVOID_ACTION_PASS_THROUGH) {
-            if (coasting) {
+            if (coasting && (avoid_out.action == NAV_AVOID_ACTION_REPLAN ||
+                             avoid_out.action == NAV_AVOID_ACTION_BLOCKED || avoid_out.v < 0.0f)) {
                 enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
                 return;
             }
-            handle_avoid_output(&avoid_out, pose, &motion, now);
+            handle_avoid_output(&avoid_out, pose, &motion, now, coasting);
             return;
         }
+    }
+    if (coasting && tracker_blocked) {
+        enter_recovery(NAV_LOCALIZATION_UNCERTAIN);
+        return;
     }
     set_recovery_reason(coasting ? NAV_LOCALIZATION_COASTING : NAV_OK);
 
@@ -749,6 +804,7 @@ void App_Navigation_Init(void)
     replay_path = tx_busy = remote_press_seen = false;
     recovering_obstacle = false;
     replan_after_stop = false;
+    recovery_can_coast = false;
     tracking_pose_revision = g_slam_pose_revision;
     goal_confirm_after_us = 0U;
     NavTracker_Reset(&tracker);

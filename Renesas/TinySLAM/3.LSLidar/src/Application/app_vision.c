@@ -3,14 +3,9 @@
 #include "k230_data_process.h"
 #include "link_k230.h"
 #include "gpt.h"
-#include <math.h>
 
-/** @brief K230 画面宽度的一半，用于把像素偏差换算成转向角度。 */
-#define VISION_HALF_WIDTH 320.0f
-/** @brief 横向偏差死区（像素），小于该值时不再转向。 */
-#define VISION_X_DEADBAND 24
-/** @brief 横向偏差超过该像素值时只转向、不前进。 */
-#define VISION_TURN_ONLY_X 120
+/** @brief 选择丢失目标后的搜索方向时使用的横向偏差死区（像素）。 */
+#define VISION_SEARCH_X_DEADBAND 24
 /** @brief 目标面积达到该值时接近程度记为 1（VGA 像素数）。 */
 #define VISION_AREA_STOP 150000U
 /** @brief 目标面积达到该值时开始明显减速。 */
@@ -25,17 +20,15 @@
 #define VISION_PERIOD_US 40000ULL
 /** @brief 下发开始命令后延迟该时间再使用视觉数据（微秒）。 */
 #define VISION_START_DELAY_US 300000ULL
-/** @brief 底盘线速度 / 角速度上限（STM32 侧 app_navigation_motion.c 收帧限幅为 1.05 / 4.50）。 */
+/** @brief 视觉直行的最大线速度（米/秒）。 */
 #define VISION_V_MAX 0.18f
-#define VISION_W_MAX 1.65f
 /** @brief 丢失目标时的原地搜索角速度。 */
 #define VISION_SEARCH_W 0.84f
 
 /** @brief 雷达测距的最远距离（米）。 */
 #define VISION_CLEARANCE_SCAN 0.525f
-/** @brief 车体足迹沿车头方向可前进距离小于该值即停车（米）。
- *         本值原为 0.12 m，现放大为 1.5 倍即 0.18 m。 */
-#define VISION_CLEARANCE_MIN 0.18f
+/** @brief 车体足迹沿车头方向可前进距离不超过该值即停车（米）。 */
+#define VISION_CLEARANCE_MIN 0.25f
 
 /** @brief 最近一次雷达测得的可前进距离，仅用于调试观察。 */
 float g_vision_clearance = 0.0f;
@@ -77,30 +70,19 @@ static void vision_start(uint64_t now)
     s_control_us = now;
 }
 
-/** @brief 由目标位置计算底盘线速度和角速度并下发。 */
+/** @brief 有蓝色目标时直行，接近目标时减速，达到停车距离后结束。 */
 static void vision_control(void)
 {
-    int16_t dx = g_k230_offset_x;
-    int dx_abs = (dx < 0) ? -dx : dx;
-
-    /* 雷达只做一件事：沿车头方向测到最近墙面的距离，到警戒距离就停车结束 */
     float clearance = App_Navigation_Clearance(VISION_CLEARANCE_SCAN);
     g_vision_clearance = clearance;
-    if (clearance < VISION_CLEARANCE_MIN) {
+    if (clearance <= VISION_CLEARANCE_MIN) {
         App_Navigation_VisionDrive(0.0f, 0.0f);
         k230_command_send(K230_CMD_VISION_STOP);
         s_state = VISION_REACHED;
         return;
     }
 
-    /* 角速度：目标在画面左侧时左转（正），右侧时右转（负） */
-    float w = -(float)dx / VISION_HALF_WIDTH * VISION_W_MAX;
-    if (dx_abs <= VISION_X_DEADBAND) {
-        w = 0.0f;
-    }
-    w = clampf(w, -VISION_W_MAX, VISION_W_MAX);
-
-    /* 线速度：目标越大越近，速度越低；偏差越大也越慢。
+    /* 线速度：目标越大越近，速度越低。
      * 接近程度取“面积”和“目标框高度”两者中更接近的那个：
      *   - 面积：近距离更可靠；
      *   - 框高：竖直 A4 纸的高度固定，中远距离比面积更线性。 */
@@ -111,12 +93,7 @@ static void vision_control(void)
     float near = (near_box > near_area) ? near_box : near_area;
 
     float v = VISION_V_MAX * (1.0f - 0.75f * near);
-    v *= 1.0f - 0.7f * clampf((float)dx_abs / VISION_HALF_WIDTH, 0.0f, 1.0f);
-    if (dx_abs > VISION_TURN_ONLY_X) {
-        v = 0.0f; // 目标偏得太远，先原地对准再前进
-    }
-
-    App_Navigation_VisionDrive(v, w);
+    App_Navigation_VisionDrive(v, 0.0f);
     s_state = VISION_TRACK;
 }
 
@@ -174,9 +151,9 @@ void App_Vision_Poll(void)
         if (g_k230_vision_valid) {
             /* 目标最后出现在画面左侧（offset_x < 0）就左转（w 正），
              * 在右侧就右转（w 负）；写反了会越找越远。 */
-            if (g_k230_offset_x < -VISION_X_DEADBAND) {
+            if (g_k230_offset_x < -VISION_SEARCH_X_DEADBAND) {
                 s_search_dir = 1;
-            } else if (g_k230_offset_x > VISION_X_DEADBAND) {
+            } else if (g_k230_offset_x > VISION_SEARCH_X_DEADBAND) {
                 s_search_dir = -1;
             }
         }

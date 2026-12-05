@@ -73,6 +73,7 @@ typedef struct {
     float scan_settle_s;          /**< 倒车停稳后静置重扫雷达的时间（s）。 */
     float stall_timeout_s;        /**< 有速度指令但车体几乎不动时判定物理卡死的超时（s）。 */
     float progress_reset_m;       /**< 正常前行超过该距离后清零连续重规划计数（m）。 */
+    bool prefer_local_detour;    /**< 短时定位失配时先尝试局部绕行。 */
 } NavLocalAvoidConfig;
 
 /** @brief 动态避障器运行时状态。 */

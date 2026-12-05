@@ -57,8 +57,8 @@ static void slam_backend_task(void *pvParameters)
  *
  *          第三段 终点视觉
  *            NAV_DONE 后视觉自动接管，向 K230 发开始命令并原地转找蓝色 A4 纸，
- *            找到后用 offset_x 转向、box_h/area 定速度靠近，
- *            雷达沿车头方向测到墙的距离小于 VISION_CLEARANCE_MIN 时停车。
+ *            检测到目标就直行，根据目标框高度和面积减速，丢失目标后恢复原地搜索。
+ *            沿车头方向的可前进距离不超过 25 cm 时停车。
  *
  * @note 地图放在片外 SDRAM，掉电即失，所以建图和导航必须在同一次上电内完成。
  */

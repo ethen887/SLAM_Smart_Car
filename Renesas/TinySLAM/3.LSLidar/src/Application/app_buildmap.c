@@ -144,11 +144,12 @@ enum {
 };
 
 static void send_slam_diagnostic(uint8_t event, uint8_t flags, uint64_t time_us,
-                                 Pose before, Pose after, const SlamMatchResult *match)
+                                 Pose before, Pose after, const SlamMatchResult *match, const SlamMatchTrace *trace)
 {
-    enum { PAYLOAD_SIZE = 60 };
-    uint8_t packet[PAYLOAD_SIZE + 6];
-    packet[4] = 'D'; packet[5] = 1; packet[6] = event; packet[7] = flags;
+    enum { BASE_PAYLOAD_SIZE = 60, TRACE_PAYLOAD_SIZE = 100 };
+    const uint16_t payload_size = trace ? TRACE_PAYLOAD_SIZE : BASE_PAYLOAD_SIZE;
+    uint8_t packet[TRACE_PAYLOAD_SIZE + 6];
+    packet[4] = 'D'; packet[5] = trace ? 2U : 1U; packet[6] = event; packet[7] = flags;
     const uint32_t event_id = ++diagnostic_event_id;
     memcpy(packet + 8, &event_id, 4);
     memcpy(packet + 12, &time_us, 8);
@@ -158,7 +159,18 @@ static void send_slam_diagnostic(uint8_t event, uint8_t flags, uint64_t time_us,
     const float values[] = {before.x, before.y, before.theta, after.x, after.y, after.theta,
                             match->score, match->hit_ratio};
     memcpy(packet + 32, values, sizeof(values));
-    if (!UsbSerial_can_send(sizeof(packet)) || !send_map_packet(packet, PAYLOAD_SIZE)) {
+    if (trace) {
+        const float trace_values[] = {match->pose.x, match->pose.y, match->pose.theta,
+                                      trace->prior_score, trace->prior_hit_ratio, trace->ray_score,
+                                      trace->sweep_best_score, trace->sweep_alternate_score};
+        memcpy(packet + 64, trace_values, sizeof(trace_values));
+        packet[96] = (uint8_t)trace->stage;
+        packet[97] = (uint8_t)trace->decision;
+        memcpy(packet + 98, &trace->sweep_slot, 2);
+        packet[100] = (uint8_t)trace->sweep_decision;
+        memset(packet + 101, 0, 3);
+    }
+    if (!UsbSerial_can_send(payload_size + 6U) || !send_map_packet(packet, payload_size)) {
         diagnostic_dropped++;
     }
 }
@@ -489,7 +501,7 @@ bool App_BuildMap_CommitBackend(void)
     Pose after = last_map_pose;
     (void)Slam_OdomToMapPose(engine, odom, &after);
     send_slam_diagnostic(SLAM_LOG_LOOP_COMMIT, SLAM_LOG_MAPPING, map_swap_us,
-                         before, after, &engine->stats.last_loop);
+                         before, after, &engine->stats.last_loop, NULL);
     return true;
 }
 
@@ -620,7 +632,8 @@ void App_BuildMap_OnPoints(const OnePointDef *points, uint16_t count, const Stm3
             if (match->valid) flags |= SLAM_LOG_VALID;
             if (match->degenerate) flags |= SLAM_LOG_DEGENERATE;
             if (accepted) flags |= SLAM_LOG_ACCEPTED;
-            send_slam_diagnostic(SLAM_LOG_MATCH, flags, t0, predicted, corrected, match);
+            const SlamMatchTrace *trace = engine->mode == SLAM_MODE_MAPPING ? NULL : &engine->stats.last_match_trace;
+            send_slam_diagnostic(SLAM_LOG_MATCH, flags, t0, predicted, corrected, match, trace);
         }
     }
     if (g_build_map_send_raw_rays) {

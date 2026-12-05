@@ -21,6 +21,16 @@ MAP_VIEW_LIMITS = (-BOARD_MAP_SPAN / 2, BOARD_MAP_SPAN / 2)
 BOARD_MAP_RESOLUTION = 0.04
 BOARD_SNAPSHOT_SIZE = 225
 SLAM_DIAGNOSTIC = struct.Struct('<2sBBIQIII8f')
+SLAM_MATCH_TRACE = struct.Struct('<8fBBHB3x')
+SLAM_TRACE_PAYLOAD = SLAM_DIAGNOSTIC.size + SLAM_MATCH_TRACE.size
+SLAM_MATCH_STAGES = ('tracking', 'near_search', 'near_confirm', 'sector_search',
+                     'wide_search', 'wide_confirm', 'expanded_tracking')
+SLAM_MATCH_DECISIONS = (
+    'none', 'accepted', 'bootstrap', 'no_candidate', 'degenerate', 'score_too_low', 'hit_ratio_too_low',
+    'position_outside_window', 'yaw_outside_window', 'insufficient_gain_over_prior', 'cell_not_observed_free',
+    'insufficient_ray_consistency', 'confirmation_position_mismatch', 'confirmation_yaw_mismatch',
+    'awaiting_confirmation', 'sector_candidate', 'ambiguous_sectors', 'stop_required',
+)
 SNAPSHOT_DIAGNOSTIC = struct.Struct('<IQII')
 BOARD_SNAPSHOT_PAYLOAD = 19 + (BOARD_SNAPSHOT_SIZE**2 + 3) // 4 + SNAPSHOT_DIAGNOSTIC.size
 # Snapshot payload length -> (grid width, span in meters by protocol version).
@@ -117,7 +127,7 @@ NAV_ERRORS = ('正常', '当前状态不允许此操作', '等待有效地图位
               '底盘通信异常', '车体或目标接近地图边界', '未找到通往终点的路线', '规划失败',
               '底盘里程计缺失或超时（150 ms）', '等待足够的里程计样本估算速度', '制动中，等待车身停稳',
               '等待新的雷达观测', '定位未确认，正在自主重定位', '低位移持续转向，停车重规划',
-              '激光短时失配，沿已确认路段限速通过')
+              '激光短时失配，低速跟踪或局部绕行')
 
 
 class StreamParser:
@@ -135,7 +145,7 @@ class StreamParser:
             length = int.from_bytes(self.buf[2:4], 'little')
             path_length = 14 <= length <= 6 + 8 * MAX_PATH_POINTS and (length - 6) % 8 == 0
             snapshot_layout = SNAPSHOT_LAYOUTS.get(length)
-            is_diagnostic = length == SLAM_DIAGNOSTIC.size
+            is_diagnostic = length in (SLAM_DIAGNOSTIC.size, SLAM_TRACE_PAYLOAD)
             if not path_length and snapshot_layout is None and length != 10 and not is_diagnostic and (
                 length < 17 or length > 145 or (length - 17) % 8
             ):
@@ -155,7 +165,12 @@ class StreamParser:
             if is_diagnostic:
                 tag, event, flags, event_id, board_us, scan_id, revision, snapshot_id, *values = \
                     SLAM_DIAGNOSTIC.unpack_from(frame, 4)
-                if tag != b'D\x01' or event not in (1, 2):
+                has_trace = length == SLAM_TRACE_PAYLOAD
+                if has_trace and tag == b'D\x02' and event == 1:
+                    trace = SLAM_MATCH_TRACE.unpack_from(frame, 4 + SLAM_DIAGNOSTIC.size)
+                    result.append(('slam_diagnostic', event, flags, event_id, board_us,
+                                   scan_id, revision, snapshot_id, *values, *trace))
+                elif has_trace or tag != b'D\x01' or event not in (1, 2):
                     self.bad += 1
                 else:
                     result.append(('slam_diagnostic', event, flags, event_id, board_us,
@@ -211,6 +226,9 @@ class SlamDiagnosticLog:
         'before_x_m', 'before_y_m', 'before_yaw_rad', 'after_x_m', 'after_y_m', 'after_yaw_rad',
         'occupied_added', 'occupied_removed',
         'navigation_state', 'navigation_error', 'navigation_path_points', 'navigation_target_index',
+        'candidate_x_m', 'candidate_y_m', 'candidate_yaw_rad', 'match_stage', 'match_decision',
+        'prior_score', 'prior_hit_ratio', 'ray_score', 'sweep_slot', 'sweep_decision',
+        'sweep_best_score', 'sweep_alternate_score',
     )
 
     def __init__(self, path):
@@ -229,7 +247,7 @@ class SlamDiagnosticLog:
         received_ns = time.time_ns()
         if frame[0] == 'slam_diagnostic':
             (_, event, flags, event_id, board_us, scan_id, revision, snapshot_id,
-             before_x, before_y, before_yaw, after_x, after_y, after_yaw, score, hit_ratio) = frame
+             before_x, before_y, before_yaw, after_x, after_y, after_yaw, score, hit_ratio, *trace) = frame
             row = dict(event='match' if event == 1 else 'loop_commit', board_us=board_us,
                        event_id=event_id, scan_id=scan_id, map_revision=revision,
                        snapshot_id=snapshot_id, mapping=int(bool(flags & 16)), score=score, hit_ratio=hit_ratio,
@@ -239,6 +257,22 @@ class SlamDiagnosticLog:
                 row['match_result'] = 'bootstrap' if flags & 1 else ('accepted' if flags & 8 else 'fallback')
                 row['match_valid'] = int(bool(flags & 2))
                 row['match_degenerate'] = int(bool(flags & 4))
+            if trace:
+                (x, y, yaw, prior_score, prior_hit, ray_score, best_score, alternate_score,
+                 stage, decision, slot, sweep_decision) = trace
+                row['match_stage'] = SLAM_MATCH_STAGES[stage] if stage < len(SLAM_MATCH_STAGES) else stage
+                row['match_decision'] = (SLAM_MATCH_DECISIONS[decision]
+                                         if decision < len(SLAM_MATCH_DECISIONS) else decision)
+                if decision not in (2, 3):  # Bootstrap and no matcher output have no candidate pose.
+                    row.update(candidate_x_m=x, candidate_y_m=y, candidate_yaw_rad=yaw)
+                if slot != 0xffff:
+                    row['sweep_slot'] = slot
+                if sweep_decision:
+                    row['sweep_decision'] = (SLAM_MATCH_DECISIONS[sweep_decision]
+                                             if sweep_decision < len(SLAM_MATCH_DECISIONS) else sweep_decision)
+                metrics = dict(prior_score=prior_score, prior_hit_ratio=prior_hit, ray_score=ray_score,
+                               sweep_best_score=best_score, sweep_alternate_score=alternate_score)
+                row.update({key: value for key, value in metrics.items() if math.isfinite(value)})
         elif frame[0] == 'map' and len(frame) == 6:
             _, scan_id, _, cells, _, metadata = frame
             snapshot_id, board_us, revision, dropped = metadata

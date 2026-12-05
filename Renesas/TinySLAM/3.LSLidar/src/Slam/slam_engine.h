@@ -78,6 +78,30 @@ typedef struct {
     void (*on_map_swap)(void); /**< 可选观测回调，前台交换地图缓冲后立即调用。 */
 } SlamWorkspace;
 
+/* 阶段和判定码随诊断协议 D v2 发送，已分配的值保持不变。 */
+typedef enum {
+    SLAM_MATCH_TRACKING = 0, SLAM_MATCH_NEAR_SEARCH, SLAM_MATCH_NEAR_CONFIRM,
+    SLAM_MATCH_SECTOR, SLAM_MATCH_WIDE_SEARCH, SLAM_MATCH_WIDE_CONFIRM, SLAM_MATCH_EXPANDED_TRACKING
+} SlamMatchStage;
+
+typedef enum {
+    SLAM_DECISION_NONE = 0, SLAM_DECISION_ACCEPTED, SLAM_DECISION_BOOTSTRAP,
+    SLAM_DECISION_NO_CANDIDATE, SLAM_DECISION_DEGENERATE, SLAM_DECISION_SCORE,
+    SLAM_DECISION_HIT_RATIO, SLAM_DECISION_DISTANCE, SLAM_DECISION_YAW,
+    SLAM_DECISION_PRIOR, SLAM_DECISION_CELL, SLAM_DECISION_RAYS,
+    SLAM_DECISION_CONFIRM_DISTANCE, SLAM_DECISION_CONFIRM_YAW,
+    SLAM_DECISION_WAIT_CONFIRM, SLAM_DECISION_SECTOR_CANDIDATE, SLAM_DECISION_AMBIGUOUS,
+    SLAM_DECISION_STOP_REQUIRED
+} SlamMatchDecision;
+
+typedef struct {
+    SlamMatchStage stage;
+    SlamMatchDecision decision, sweep_decision;
+    uint16_t sweep_slot; /**< UINT16_MAX 表示该帧未运行分区搜索。 */
+    float prior_score, prior_hit_ratio, ray_score;
+    float sweep_best_score, sweep_alternate_score;
+} SlamMatchTrace;
+
 /** @brief SLAM 运行统计与诊断信息。 */
 typedef struct {
     uint32_t scans_processed;    /**< 已处理完整扫描帧数。 */
@@ -91,6 +115,7 @@ typedef struct {
     uint32_t nav_obstacles_cleared; /**< 导航实时更新彻底清除的旧障碍栅格累计计数。 */
     SlamMatchResult last_match;  /**< 最近一次前端匹配详情。 */
     SlamMatchResult last_loop;   /**< 最近一次回环匹配详情。 */
+    SlamMatchTrace last_match_trace;
 } SlamStats;
 
 /** @brief 引擎内部记录增量扫描元数据（前台精修位姿与帧号）的最大条数。 */

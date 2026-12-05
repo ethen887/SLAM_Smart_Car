@@ -5,13 +5,12 @@
 #include "slam_engine.h"
 #include <string.h>
 
-#define RECOVERY_SWEEP_START_FRAMES 14U
 #define RECOVERY_HEADING_SECTORS 8U
 #define RECOVERY_INNER_TILES 9U
 #define RECOVERY_SCORE 0.76f
 #define RECOVERY_NEAR_PERIOD 4U
-#define RECOVERY_NEAR_WINDOW_M 0.20f
-#define RECOVERY_NEAR_WINDOW_RAD 0.20f
+#define RECOVERY_NEAR_WINDOW_M 0.44f
+#define RECOVERY_NEAR_WINDOW_RAD 0.42f
 
 static const int8_t recovery_tiles[][2] = {
     {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1},
@@ -90,31 +89,61 @@ static float recovery_scan_score(const Map *map, const SlamScan *scan, const Sla
 }
 
 /* 小幅打滑可在里程计附近复核，即使两个好位姿的得分相差不到扩窗要求的 0.15。 */
-static bool confirm_near_recovery(SlamEngine *engine, const SlamScan *scan, const SlamMatchResult *match,
-                                  Pose predicted, float prior_score, bool confirming_near)
+static SlamMatchDecision confirm_near_recovery(SlamEngine *engine, const SlamScan *scan,
+                                               const SlamMatchResult *match, Pose predicted,
+                                               Pose search_center, float prior_score, bool confirming_near,
+                                               SlamMatchTrace *trace)
 {
-    const float dx = match->pose.x - predicted.x, dy = match->pose.y - predicted.y;
-    if (hypotf(dx, dy) > RECOVERY_NEAR_WINDOW_M ||
-        fabsf(Slam_NormalizeAngle(match->pose.theta - predicted.theta)) > RECOVERY_NEAR_WINDOW_RAD ||
-        match->score + 0.02f < prior_score ||
-        !recovery_pose_on_free_cell(&engine->front_map, match->pose) ||
-        recovery_scan_score(&engine->front_map, scan, match) < 0.68f) return false;
+    const float distance = hypotf(match->pose.x - predicted.x, match->pose.y - predicted.y);
+    const float yaw_error = fabsf(Slam_NormalizeAngle(match->pose.theta - predicted.theta));
+    if (distance > RECOVERY_NEAR_WINDOW_M) return SLAM_DECISION_DISTANCE;
+    if (yaw_error > RECOVERY_NEAR_WINDOW_RAD) return SLAM_DECISION_YAW;
+    const bool larger_correction = distance > 0.20f || yaw_error > 0.20f;
+    if (larger_correction && match->score < 0.74f) return SLAM_DECISION_SCORE;
+    if (larger_correction && match->hit_ratio < 0.78f) return SLAM_DECISION_HIT_RATIO;
+    if (match->score + 0.02f < prior_score) return SLAM_DECISION_PRIOR;
+    if (!recovery_pose_on_free_cell(&engine->front_map, match->pose)) return SLAM_DECISION_CELL;
+    trace->ray_score = recovery_scan_score(&engine->front_map, scan, match);
+    if (trace->ray_score < (larger_correction ? 0.70f : 0.68f)) return SLAM_DECISION_RAYS;
 
     /* 不一致的下一圈只否决候选，把机会让给分区搜索。 */
     if (confirming_near) {
-        const Pose previous = Slam_ApplyMapToOdom(engine->nav_near_transform, scan->odom_pose);
-        return hypotf(match->pose.x - previous.x, match->pose.y - previous.y) <= 0.06f &&
-               fabsf(Slam_NormalizeAngle(match->pose.theta - previous.theta)) <= 0.04f;
+        if (hypotf(match->pose.x - search_center.x, match->pose.y - search_center.y) > 0.06f)
+            return SLAM_DECISION_CONFIRM_DISTANCE;
+        if (fabsf(Slam_NormalizeAngle(match->pose.theta - search_center.theta)) > 0.04f)
+            return SLAM_DECISION_CONFIRM_YAW;
+        return SLAM_DECISION_ACCEPTED;
     }
     engine->nav_near_transform = Slam_ComputeMapToOdom(match->pose, scan->odom_pose);
     engine->nav_has_near_candidate = true;
-    return false;
+    return SLAM_DECISION_WAIT_CONFIRM;
 }
 
-static void finish_recovery_slot(SlamEngine *engine, const SlamScan *scan, const SlamMatchResult *match)
+static SlamMatchDecision confirm_wide_recovery(SlamEngine *engine, const SlamScan *scan,
+                                               const SlamMatchResult *match, Pose search_center,
+                                               float prior_score, bool confirming, SlamMatchTrace *trace)
 {
-    if (match->valid && !match->degenerate && recovery_pose_on_free_cell(&engine->front_map, match->pose)) {
-        const float score = recovery_scan_score(&engine->front_map, scan, match);
+    if (!recovery_pose_on_free_cell(&engine->front_map, match->pose)) return SLAM_DECISION_CELL;
+    trace->ray_score = recovery_scan_score(&engine->front_map, scan, match);
+    if (trace->ray_score < RECOVERY_SCORE) return SLAM_DECISION_RAYS;
+    if (match->score < prior_score + 0.15f) return SLAM_DECISION_PRIOR;
+    if (confirming) {
+        if (hypotf(match->pose.x - search_center.x, match->pose.y - search_center.y) > 0.10f)
+            return SLAM_DECISION_CONFIRM_DISTANCE;
+        if (fabsf(Slam_NormalizeAngle(match->pose.theta - search_center.theta)) > 0.08f)
+            return SLAM_DECISION_CONFIRM_YAW;
+        return SLAM_DECISION_ACCEPTED;
+    }
+    engine->nav_relocation_transform = Slam_ComputeMapToOdom(match->pose, scan->odom_pose);
+    engine->nav_has_relocation_candidate = true;
+    return SLAM_DECISION_WAIT_CONFIRM;
+}
+
+static void finish_recovery_slot(SlamEngine *engine, const SlamScan *scan,
+                                 const SlamMatchResult *match, SlamMatchTrace *trace)
+{
+    if (trace->decision == SLAM_DECISION_SECTOR_CANDIDATE) {
+        const float score = trace->ray_score;
         if (score > engine->nav_recovery_best_score) {
             if (engine->nav_recovery_best_score > 0.0f &&
                 distinct_recovery_pose(match->pose, engine->nav_recovery_best_pose)) {
@@ -132,10 +161,16 @@ static void finish_recovery_slot(SlamEngine *engine, const SlamScan *scan, const
     if (next != RECOVERY_INNER_TILES * RECOVERY_HEADING_SECTORS && next != end) return;
 
     /* 冻结地图时对比相隔较远的候选，避免相似走廊里随便选一个高分位姿。 */
-    if (engine->nav_recovery_best_score >= RECOVERY_SCORE &&
-        engine->nav_recovery_best_score >= engine->nav_recovery_alternate_score + 0.045f) {
+    trace->sweep_best_score = engine->nav_recovery_best_score;
+    trace->sweep_alternate_score = engine->nav_recovery_alternate_score;
+    if (engine->nav_recovery_best_score < RECOVERY_SCORE) {
+        trace->sweep_decision = SLAM_DECISION_SCORE;
+    } else if (engine->nav_recovery_best_score < engine->nav_recovery_alternate_score + 0.045f) {
+        trace->sweep_decision = SLAM_DECISION_AMBIGUOUS;
+    } else if (!engine->nav_has_near_candidate) {
         engine->nav_relocation_transform = Slam_ComputeMapToOdom(engine->nav_recovery_best_pose, scan->odom_pose);
         engine->nav_has_relocation_candidate = true;
+        trace->sweep_decision = SLAM_DECISION_WAIT_CONFIRM;
         reset_recovery_scores(engine);
     }
     if (next == end) reset_recovery_sweep(engine);
@@ -335,6 +370,9 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
     bool match_accepted = false;
     SlamMatchResult match;
     memset(&match, 0, sizeof(match));
+    SlamMatchTrace trace = {.decision = SLAM_DECISION_BOOTSTRAP, .sweep_slot = UINT16_MAX,
+                            .prior_score = NAN, .prior_hit_ratio = NAN, .ray_score = NAN,
+                            .sweep_best_score = NAN, .sweep_alternate_score = NAN};
     if (!engine->initialized) {
         // 首帧直接以里程计位姿建立地图参考系
         corrected = scan->odom_pose;
@@ -362,16 +400,13 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
         if (prior_evaluated) {
             SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
         }
-        const bool sweeping = recovering && stationary && !confirming && !near_probe &&
-                              (engine->nav_lost_frames >= RECOVERY_SWEEP_START_FRAMES ||
-                               engine->nav_recovery_slot > 0U || prior_score < 0.25f);
+        const bool sweeping = recovering && stationary && !confirming && !near_probe;
         const bool wide_search = (engine->mode == SLAM_MODE_LOCALIZATION || engine->mode == SLAM_MODE_NAV_RECOVERY) &&
-                                 stationary && !sweeping && !near_probe &&
+                                 stationary && !recovering &&
                                  engine->nav_lost_frames % 9U == 8U;
         const bool wide_relocation = wide_search || confirming;
         const bool relocalizing = sweeping || wide_relocation ||
-                                  (tracking_lost && engine->mode != SLAM_MODE_NAV_UPDATE &&
-                                   (!recovering || stationary) &&
+                                  (tracking_lost && !recovering && engine->mode != SLAM_MODE_NAV_UPDATE &&
                                    engine->nav_lost_frames % 3U == 2U);
         Pose search_center = pred;
         if (relocalizing) {
@@ -392,15 +427,25 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
             active_cfg.min_hit_ratio = fmaxf(active_cfg.min_hit_ratio, 0.45f);
         }
         if (near_probe) {
+            trace.stage = confirming_near ? SLAM_MATCH_NEAR_CONFIRM : SLAM_MATCH_NEAR_SEARCH;
             engine->nav_last_near_probe_scan = engine->stats.scans_processed;
             active_cfg.linear_search_window_m = RECOVERY_NEAR_WINDOW_M;
             active_cfg.angular_search_window_rad = RECOVERY_NEAR_WINDOW_RAD;
-            active_cfg.angular_step_rad = 0.025f;
+            active_cfg.angular_step_rad = 0.035f;
             active_cfg.min_score = 0.72f;
             active_cfg.min_hit_ratio = 0.76f;
+            if (confirming_near) {
+                search_center = Slam_ApplyMapToOdom(engine->nav_near_transform, scan->odom_pose);
+                active_cfg.linear_search_window_m = 0.10f;
+                active_cfg.angular_search_window_rad = 0.08f;
+                active_cfg.angular_step_rad = 0.025f;
+            }
         } else if (sweeping) {
+            trace.stage = SLAM_MATCH_SECTOR;
+            trace.sweep_slot = engine->nav_recovery_slot;
             recovery_search_window(engine, &search_center, &active_cfg);
         } else if (wide_relocation) {
+            trace.stage = confirming ? SLAM_MATCH_WIDE_CONFIRM : SLAM_MATCH_WIDE_SEARCH;
             /* 仅在地图冻结、车已停下且连续失配时扩窗，下一帧在候选附近复核。 */
             active_cfg.linear_search_window_m = 1.20f;
             active_cfg.angular_search_window_rad = 0.75f;
@@ -413,6 +458,8 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 active_cfg.angular_search_window_rad = 0.10f;
                 active_cfg.angular_step_rad = 0.025f;
             }
+        } else if (relocalizing) {
+            trace.stage = SLAM_MATCH_EXPANDED_TRACKING;
         }
         bool ran = SlamMatcher_Match(&engine->front_grid, scan, search_center,
                                      &active_cfg, &match);
@@ -421,38 +468,48 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
         engine->nav_has_near_candidate = false;
 
         corrected = pred;
-        if (ran && match.valid && !match.degenerate) {
+        if (!ran) {
+            trace.decision = SLAM_DECISION_NO_CANDIDATE;
+        } else if (match.degenerate) {
+            trace.decision = SLAM_DECISION_DEGENERATE;
+        } else if (!match.valid) {
+            trace.decision = match.score < active_cfg.min_score ? SLAM_DECISION_SCORE : SLAM_DECISION_HIT_RATIO;
+        } else {
             const float corr_dist = hypotf(match.pose.x - pred.x, match.pose.y - pred.y);
             const float corr_yaw = fabsf(Slam_NormalizeAngle(match.pose.theta - pred.theta));
-            bool accept = true;
+            trace.decision = SLAM_DECISION_ACCEPTED;
             if (near_probe) {
-                accept = confirm_near_recovery(engine, scan, &match, pred, prior_score, confirming_near);
+                trace.decision = confirm_near_recovery(engine, scan, &match, pred, search_center,
+                                                       prior_score, confirming_near, &trace);
             } else if (sweeping) {
-                accept = false;
+                /* 扫到里程计附近的高置信候选时，下一圈就可以确认，不必等整轮分区搜索。 */
+                if (corr_dist <= RECOVERY_NEAR_WINDOW_M && corr_yaw <= RECOVERY_NEAR_WINDOW_RAD &&
+                    match.score >= 0.74f && match.hit_ratio >= 0.78f && match.score + 0.02f >= prior_score) {
+                    trace.decision = confirm_near_recovery(engine, scan, &match, pred, search_center,
+                                                           prior_score, false, &trace);
+                } else if (recovery_pose_on_free_cell(&engine->front_map, match.pose)) {
+                    trace.ray_score = recovery_scan_score(&engine->front_map, scan, &match);
+                    trace.decision = trace.ray_score >= active_cfg.min_score ? SLAM_DECISION_SECTOR_CANDIDATE
+                                                                           : SLAM_DECISION_RAYS;
+                } else {
+                    trace.decision = SLAM_DECISION_CELL;
+                }
             } else if (wide_relocation) {
                 if (!prior_evaluated) SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
                 prior_evaluated = true;
-                const bool strong = match.score >= active_cfg.min_score &&
-                                    match.hit_ratio >= active_cfg.min_hit_ratio && match.score >= prior_score + 0.15f;
-                accept = strong && confirming &&
-                         recovery_pose_on_free_cell(&engine->front_map, match.pose) &&
-                         recovery_scan_score(&engine->front_map, scan, &match) >= RECOVERY_SCORE &&
-                         hypotf(match.pose.x - search_center.x, match.pose.y - search_center.y) <= 0.10f &&
-                         fabsf(Slam_NormalizeAngle(match.pose.theta - search_center.theta)) <= 0.08f;
-                if (strong && !confirming) {
-                    engine->nav_relocation_transform = Slam_ComputeMapToOdom(match.pose, scan->odom_pose);
-                    engine->nav_has_relocation_candidate = true;
-                }
-            } else if (relocalizing) {
-                accept = (match.score >= 0.65f && match.hit_ratio >= 0.65f);
-            } else if (engine->mode != SLAM_MODE_MAPPING) {
+                trace.decision = confirm_wide_recovery(engine, scan, &match, search_center,
+                                                       prior_score, confirming, &trace);
+            } else if (!relocalizing && engine->mode != SLAM_MODE_MAPPING) {
                 if (tracking_lost) {
                     /* 短暂遮挡消失后允许在行驶中重新锁定原位姿，较大的跳变留给停车重定位。 */
-                    accept = engine->mode == SLAM_MODE_NAV_UPDATE && corr_dist <= 0.07f &&
-                             corr_yaw <= 0.035f && match.score >= 0.78f && match.hit_ratio >= 0.78f;
+                    if (engine->mode != SLAM_MODE_NAV_UPDATE) trace.decision = SLAM_DECISION_STOP_REQUIRED;
+                    else if (corr_dist > 0.07f) trace.decision = SLAM_DECISION_DISTANCE;
+                    else if (corr_yaw > 0.035f) trace.decision = SLAM_DECISION_YAW;
+                    else if (match.score < 0.78f) trace.decision = SLAM_DECISION_SCORE;
+                    else if (match.hit_ratio < 0.78f) trace.decision = SLAM_DECISION_HIT_RATIO;
                 } else if (corr_yaw > 0.06f) {
                     /* 单帧航向修正超过 3.4° 而 IMU 未见转动：判为急刹点头/遮挡造成的伪匹配，拒绝。 */
-                    accept = false;
+                    trace.decision = SLAM_DECISION_YAW;
                 } else if (corr_dist > 0.10f) {
                     SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
                     prior_evaluated = true;
@@ -460,14 +517,18 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                                             match.score + 0.01f >= prior_score);
                     const bool skid_recovery = (match.score >= 0.60f && match.hit_ratio >= 0.60f &&
                                                 match.score >= prior_score + 0.05f);
-                    accept = high_lock || skid_recovery;
+                    if (!high_lock && !skid_recovery) {
+                        if (match.score < 0.60f) trace.decision = SLAM_DECISION_SCORE;
+                        else if (match.hit_ratio < 0.60f) trace.decision = SLAM_DECISION_HIT_RATIO;
+                        else trace.decision = SLAM_DECISION_PRIOR;
+                    }
                 }
-            } else if ((corr_dist > 0.18f || corr_yaw > 0.18f) &&
+            } else if (engine->mode == SLAM_MODE_MAPPING && (corr_dist > 0.18f || corr_yaw > 0.18f) &&
                        (match.score < 0.60f || match.hit_ratio < 0.60f)) {
-                accept = false;
+                trace.decision = match.score < 0.60f ? SLAM_DECISION_SCORE : SLAM_DECISION_HIT_RATIO;
             }
 
-            if (accept) {
+            if (trace.decision == SLAM_DECISION_ACCEPTED) {
                 if (!relocalizing && engine->mode != SLAM_MODE_MAPPING &&
                     match.score < 0.72f && corr_dist <= 0.10f && corr_yaw <= 0.10f) {
                     const float alpha = 0.55f;
@@ -485,12 +546,13 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 match_accepted = true;
             }
         }
-        if (sweeping) finish_recovery_slot(engine, scan, &match);
+        if (sweeping) finish_recovery_slot(engine, scan, &match, &trace);
         if (!match_accepted) {
             engine->stats.frontend_fallback++;
             /* 导航实际保留的是 pred，拒绝的高分候选不能证明当前位置可靠。 */
             if (!prior_evaluated) {
                 SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
+                prior_evaluated = true;
             }
             const bool mismatched = prior_score < 0.45f || prior_hit < 0.45f ||
                                     (ran && match.valid && !match.degenerate &&
@@ -502,8 +564,13 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                 engine->nav_lost_frames = 0U;
             }
         }
+        if (prior_evaluated) {
+            trace.prior_score = prior_score;
+            trace.prior_hit_ratio = prior_hit;
+        }
     }
 
+    engine->stats.last_match_trace = trace;
     engine->stats.scans_processed++;
     engine->last_pose = corrected;
     if (out_map_pose) *out_map_pose = corrected;

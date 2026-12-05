@@ -8,15 +8,17 @@
 bool Serial_debug_send(const uint8_t *data, uint32_t len) { (void)data; (void)len; return true; }
 static uint8_t snapshot[(BUILD_MAP_SNAPSHOT_CELLS + 3U) / 4U + 45U];
 static uint32_t snapshot_size;
-static uint8_t last_diagnostic[66];
+static uint8_t last_diagnostic[106];
+static uint32_t last_diagnostic_size;
 static unsigned diagnostics;
 static bool tx_available = true;
 bool UsbSerial_can_send(uint32_t len) { return tx_available && len <= sizeof(snapshot); }
 bool UsbSerial_send(const uint8_t *data, uint32_t len) {
     assert(len <= sizeof(snapshot));
     if (data[4] == 'D') {
-        assert(len == sizeof(last_diagnostic) && data[5] == 1);
+        assert((len == 66U && data[5] == 1) || (len == 106U && data[5] == 2));
         memcpy(last_diagnostic, data, len);
+        last_diagnostic_size = len;
         diagnostics++;
     } else {
         memcpy(snapshot, data, len);
@@ -139,7 +141,7 @@ static void test_board_slam_adapter(void)
     assert(g_slam_scans >= 3U && g_build_map_frames >= 3U && g_slam_last_score > 0.5f);
     assert(diagnostics == g_build_map_frames && last_diagnostic[6] == 1);
     assert((last_diagnostic[7] & 26U) == 26U && !(last_diagnostic[7] & 1U));
-    assert_packet_checksum(last_diagnostic, sizeof(last_diagnostic));
+    assert_packet_checksum(last_diagnostic, last_diagnostic_size);
     uint32_t event_id, scan_id, revision, snapshot_id;
     uint64_t board_us;
     float values[8];
@@ -354,10 +356,44 @@ static void test_board_slam_adapter(void)
     App_BuildMap_ResetScanAccum();
     feed_n10_turn(-1.45f, -1.0f, stopped_yaw, -0.80f, -0.92f, 0.06f);
     assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    assert(last_diagnostic_size == 106U && last_diagnostic[5] == 2);
+    assert_packet_checksum(last_diagnostic, last_diagnostic_size);
+    assert(last_diagnostic[96] == SLAM_MATCH_NEAR_SEARCH);
+    assert(last_diagnostic[97] == SLAM_DECISION_WAIT_CONFIRM);
+    float candidate[3];
+    memcpy(candidate, last_diagnostic + 64, sizeof(candidate));
+    assert(hypotf(candidate[0] + 0.25f, candidate[1]) < 0.09f && fabsf(candidate[2] - stopped_yaw) < 0.05f);
     feed_n10_turn(-1.45f, -1.0f, stopped_yaw, -0.80f, -0.92f, 0.06f);
+    assert(last_diagnostic[96] == SLAM_MATCH_NEAR_CONFIRM);
+    assert(last_diagnostic[97] == SLAM_DECISION_ACCEPTED);
     assert(App_BuildMap_NavigationPoseReliable(now_us, 0U));
     assert(App_BuildMap_GetRobotPose(&est));
     assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta - stopped_yaw) < 0.05f);
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
+
+    /* 连续航向偏差超出旧的近点搜索范围，不能等到几十圈分区扫描才复核。 */
+    App_BuildMap_SetNavLiveUpdateMode(true);
+    App_BuildMap_ResetScanAccum();
+    const float shifted_yaw = stopped_yaw + 0.31f;
+    for (int k = 0; k < 3; ++k) {
+        feed_n10_turn(-1.45f, -1.0f, shifted_yaw, -0.80f, -0.92f, 0.06f);
+    }
+    assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    assert(last_diagnostic[96] == SLAM_MATCH_TRACKING && last_diagnostic[97] == SLAM_DECISION_YAW);
+    assert(last_diagnostic[7] & 2U); /* 匹配器有候选，前端拒绝候选的原因是航向偏差。 */
+    App_BuildMap_SetNavRecoveryMode();
+    App_BuildMap_ResetScanAccum();
+    feed_n10_turn(-1.45f, -1.0f, shifted_yaw + 1.40f, -0.80f, -0.92f, 0.06f);
+    assert(last_diagnostic[96] == SLAM_MATCH_NEAR_SEARCH);
+    assert(last_diagnostic[97] != SLAM_DECISION_WAIT_CONFIRM && last_diagnostic[97] != SLAM_DECISION_ACCEPTED);
+    App_BuildMap_ResetScanAccum();
+    feed_n10_turn(-1.45f, -1.0f, shifted_yaw, -0.80f, -0.92f, 0.06f);
+    assert(last_diagnostic[96] == SLAM_MATCH_SECTOR && last_diagnostic[97] == SLAM_DECISION_WAIT_CONFIRM);
+    assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    feed_n10_turn(-1.45f, -1.0f, shifted_yaw, -0.80f, -0.92f, 0.06f);
+    assert(last_diagnostic[96] == SLAM_MATCH_NEAR_CONFIRM && last_diagnostic[97] == SLAM_DECISION_ACCEPTED);
+    assert(App_BuildMap_NavigationPoseReliable(now_us, 0U) && App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta - shifted_yaw) < 0.05f);
     assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
     sim_moved_box_present = false;
 }
