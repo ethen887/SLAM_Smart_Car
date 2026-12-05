@@ -6,6 +6,8 @@
 #include "usb_serial.h"
 #include "stm32_data_process.h"
 #include "gpt.h"
+#include "nav_costmap.h"
+#include <float.h>
 #include <math.h>
 #include <string.h>
 
@@ -192,6 +194,12 @@ static inline unsigned encode_snapshot_val(uint8_t obstacle, bool observed)
     return observed ? 1U : 0U;
 }
 
+static bool snapshot_cell_occupied(const Cell *cell, int x, int y, int noise_span_cells)
+{
+    return cell->observed && cell->log_odds > 0.0f &&
+           !map_cell_is_small_obstacle(&g_build_map, x, y, FLT_MIN, noise_span_cells);
+}
+
 /* Authoritative binary snapshot (v10: 225x225 grid and v9 diagnostic metadata).
  * 0=unknown, 1=free, 2=obstacle, 3=wall candidate. */
 void App_BuildMap_PublishSnapshot(void)
@@ -212,26 +220,29 @@ void App_BuildMap_PublishSnapshot(void)
     /* Pass 1: 顺序读片外 SDRAM，以 2×2 降采样并跳过未观测格的 log_odds。 */
     memset(snap_seen_bits, 0, sizeof(snap_seen_bits));
     const Cell *cells = g_build_map_cells;
+    const int noise_span_cells = (int)(NAV_BODY_RADIUS_M / g_build_map.c.resolution);
     for (unsigned sy = 0; sy < SH; ++sy) {
         const Cell *row0 = &cells[(sy * 2U) * MAP_WIDTH];
         const Cell *row1 = &cells[(sy * 2U + 1U) * MAP_WIDTH];
         const unsigned sbase = sy * SW;
         for (unsigned sx = 0; sx < SW; ++sx) {
-            const unsigned x0 = sx * 2U;
+            const int x0 = (int)sx * 2;
             const uint8_t o00 = row0[x0].observed;
-            const uint8_t o01 = row0[x0 + 1U].observed;
+            const uint8_t o01 = row0[x0 + 1].observed;
             const uint8_t o10 = row1[x0].observed;
-            const uint8_t o11 = row1[x0 + 1U].observed;
+            const uint8_t o11 = row1[x0 + 1].observed;
             const unsigned si = sbase + sx;
             if ((uint8_t)(o00 | o01 | o10 | o11) == 0U) {
                 snap_obs[si] = 0U;
                 continue;
             }
             snap_seen_bits[si >> 3U] |= (uint8_t)(1U << (si & 7U));
-            const bool occ = (o00 && row0[x0].log_odds > 0.0f) ||
-                             (o01 && row0[x0 + 1U].log_odds > 0.0f) ||
-                             (o10 && row1[x0].log_odds > 0.0f) ||
-                             (o11 && row1[x0 + 1U].log_odds > 0.0f);
+            /* 去噪先于降采样，避免同一个小斑点跨过快照格边界后变成大障碍。 */
+            const int y0 = (int)sy * 2;
+            const bool occ = snapshot_cell_occupied(&row0[x0], x0, y0, noise_span_cells) ||
+                             snapshot_cell_occupied(&row0[x0 + 1], x0 + 1, y0, noise_span_cells) ||
+                             snapshot_cell_occupied(&row1[x0], x0, y0 + 1, noise_span_cells) ||
+                             snapshot_cell_occupied(&row1[x0 + 1], x0 + 1, y0 + 1, noise_span_cells);
             snap_obs[si] = occ ? 1U : 0U;
         }
     }

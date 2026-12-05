@@ -9,6 +9,9 @@
 #define RECOVERY_HEADING_SECTORS 8U
 #define RECOVERY_INNER_TILES 9U
 #define RECOVERY_SCORE 0.76f
+#define RECOVERY_NEAR_PERIOD 4U
+#define RECOVERY_NEAR_WINDOW_M 0.20f
+#define RECOVERY_NEAR_WINDOW_RAD 0.20f
 
 static const int8_t recovery_tiles[][2] = {
     {0, 0}, {1, 0}, {-1, 0}, {0, 1}, {0, -1}, {1, 1}, {-1, 1}, {1, -1}, {-1, -1},
@@ -25,6 +28,7 @@ static void reset_recovery_scores(SlamEngine *engine)
 static void reset_recovery_sweep(SlamEngine *engine)
 {
     engine->nav_recovery_slot = 0U;
+    engine->nav_last_near_probe_scan = engine->stats.scans_processed - RECOVERY_NEAR_PERIOD;
     reset_recovery_scores(engine);
 }
 
@@ -83,6 +87,28 @@ static float recovery_scan_score(const Map *map, const SlamScan *scan, const Sla
         }
     }
     return rays > 0U ? match->score - 0.30f * (float)through_wall / (float)rays : 0.0f;
+}
+
+/* 小幅打滑可在里程计附近复核，即使两个好位姿的得分相差不到扩窗要求的 0.15。 */
+static bool confirm_near_recovery(SlamEngine *engine, const SlamScan *scan, const SlamMatchResult *match,
+                                  Pose predicted, float prior_score, bool confirming_near)
+{
+    const float dx = match->pose.x - predicted.x, dy = match->pose.y - predicted.y;
+    if (hypotf(dx, dy) > RECOVERY_NEAR_WINDOW_M ||
+        fabsf(Slam_NormalizeAngle(match->pose.theta - predicted.theta)) > RECOVERY_NEAR_WINDOW_RAD ||
+        match->score + 0.02f < prior_score ||
+        !recovery_pose_on_free_cell(&engine->front_map, match->pose) ||
+        recovery_scan_score(&engine->front_map, scan, match) < 0.68f) return false;
+
+    /* 不一致的下一圈只否决候选，把机会让给分区搜索。 */
+    if (confirming_near) {
+        const Pose previous = Slam_ApplyMapToOdom(engine->nav_near_transform, scan->odom_pose);
+        return hypotf(match->pose.x - previous.x, match->pose.y - previous.y) <= 0.06f &&
+               fabsf(Slam_NormalizeAngle(match->pose.theta - previous.theta)) <= 0.04f;
+    }
+    engine->nav_near_transform = Slam_ComputeMapToOdom(match->pose, scan->odom_pose);
+    engine->nav_has_near_candidate = true;
+    return false;
 }
 
 static void finish_recovery_slot(SlamEngine *engine, const SlamScan *scan, const SlamMatchResult *match)
@@ -250,10 +276,11 @@ void Slam_Reset(SlamEngine *engine)
     engine->front_grid_stale = false;
     engine->nav_lost_frames = 0U;
     engine->nav_has_relocation_candidate = false;
-    reset_recovery_sweep(engine);
+    engine->nav_has_near_candidate = false;
     engine->pending_count = 0U;
     engine->pending_overflow = false;
     memset(&engine->stats, 0, sizeof(engine->stats));
+    reset_recovery_sweep(engine);
 }
 
 void Slam_SetMode(SlamEngine *engine, SlamMode mode)
@@ -273,6 +300,7 @@ void Slam_SetMode(SlamEngine *engine, SlamMode mode)
     }
     if (engine->mode != mode) {
         engine->nav_has_relocation_candidate = false;
+        engine->nav_has_near_candidate = false;
         reset_recovery_sweep(engine);
     }
     engine->mode = mode;
@@ -320,20 +348,25 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                                 fabsf(Slam_NormalizeAngle(pred.theta - prev_pose.theta)) <= 0.05f;
         if (!stationary) {
             engine->nav_has_relocation_candidate = false;
+            engine->nav_has_near_candidate = false;
             reset_recovery_sweep(engine);
         }
         const bool confirming = engine->nav_has_relocation_candidate;
         float prior_score = 0.0f, prior_hit = 0.0f;
         const bool recovering = engine->mode == SLAM_MODE_NAV_RECOVERY && tracking_lost;
+        const bool confirming_near = engine->nav_has_near_candidate;
+        const bool near_probe = recovering && stationary && !confirming &&
+                                (confirming_near || engine->stats.scans_processed -
+                                 engine->nav_last_near_probe_scan >= RECOVERY_NEAR_PERIOD);
         bool prior_evaluated = recovering;
         if (prior_evaluated) {
             SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);
         }
-        const bool sweeping = recovering && stationary && !confirming &&
+        const bool sweeping = recovering && stationary && !confirming && !near_probe &&
                               (engine->nav_lost_frames >= RECOVERY_SWEEP_START_FRAMES ||
                                engine->nav_recovery_slot > 0U || prior_score < 0.25f);
         const bool wide_search = (engine->mode == SLAM_MODE_LOCALIZATION || engine->mode == SLAM_MODE_NAV_RECOVERY) &&
-                                 stationary && !sweeping &&
+                                 stationary && !sweeping && !near_probe &&
                                  engine->nav_lost_frames % 9U == 8U;
         const bool wide_relocation = wide_search || confirming;
         const bool relocalizing = sweeping || wide_relocation ||
@@ -358,7 +391,14 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
             active_cfg.min_score = fmaxf(active_cfg.min_score, 0.45f);
             active_cfg.min_hit_ratio = fmaxf(active_cfg.min_hit_ratio, 0.45f);
         }
-        if (sweeping) {
+        if (near_probe) {
+            engine->nav_last_near_probe_scan = engine->stats.scans_processed;
+            active_cfg.linear_search_window_m = RECOVERY_NEAR_WINDOW_M;
+            active_cfg.angular_search_window_rad = RECOVERY_NEAR_WINDOW_RAD;
+            active_cfg.angular_step_rad = 0.025f;
+            active_cfg.min_score = 0.72f;
+            active_cfg.min_hit_ratio = 0.76f;
+        } else if (sweeping) {
             recovery_search_window(engine, &search_center, &active_cfg);
         } else if (wide_relocation) {
             /* 仅在地图冻结、车已停下且连续失配时扩窗，下一帧在候选附近复核。 */
@@ -378,13 +418,16 @@ bool Slam_FrontendStep(SlamEngine *engine, const SlamScan *scan, Pose *out_map_p
                                      &active_cfg, &match);
         engine->stats.last_match = match;
         engine->nav_has_relocation_candidate = false;
+        engine->nav_has_near_candidate = false;
 
         corrected = pred;
         if (ran && match.valid && !match.degenerate) {
             const float corr_dist = hypotf(match.pose.x - pred.x, match.pose.y - pred.y);
             const float corr_yaw = fabsf(Slam_NormalizeAngle(match.pose.theta - pred.theta));
             bool accept = true;
-            if (sweeping) {
+            if (near_probe) {
+                accept = confirm_near_recovery(engine, scan, &match, pred, prior_score, confirming_near);
+            } else if (sweeping) {
                 accept = false;
             } else if (wide_relocation) {
                 if (!prior_evaluated) SlamMatcher_EvaluateScore(&engine->front_grid, scan, pred, &prior_score, &prior_hit);

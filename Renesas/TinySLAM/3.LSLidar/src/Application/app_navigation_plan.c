@@ -75,33 +75,12 @@ static bool static_raw_occupied(const Map *map, int gx, int gy, bool include_loc
            (!include_local || !NavLocalMap_IsStaticCleared(&g_nav_local_map, gx, gy));
 }
 
-static int static_occupied_neighbors(const Map *map, int gx, int gy, bool include_local,
-                                     int *first_nx, int *first_ny)
-{
-    int count = 0;
-    for (int dy = -1; dy <= 1; ++dy) {
-        for (int dx = -1; dx <= 1; ++dx) {
-            if (dx == 0 && dy == 0) continue;
-            const int nx = gx + dx, ny = gy + dy;
-            if (!static_raw_occupied(map, nx, ny, include_local)) continue;
-            if (count == 0 && first_nx && first_ny) {
-                *first_nx = nx;
-                *first_ny = ny;
-            }
-            if (++count >= 2) return count;
-        }
-    }
-    return count;
-}
-
-/** @brief 与 NavCostmap 一致的保墙去噪判定：仅承认 8-连通格数 >= 3 的有效墙体/障碍，忽略 4~8 cm 孤立碎点。 */
+/** @brief 与全局代价地图使用相同的孤立簇跨度限制。 */
 static bool static_cell_supported(const Map *map, int gx, int gy, bool include_local)
 {
     if (!static_raw_occupied(map, gx, gy, include_local)) return false;
-    int nx = 0, ny = 0;
-    const int deg = static_occupied_neighbors(map, gx, gy, include_local, &nx, &ny);
-    if (deg >= 2) return true;
-    return deg == 1 && static_occupied_neighbors(map, nx, ny, include_local, NULL, NULL) >= 2;
+    const int noise_span_cells = (int)(NAV_BODY_RADIUS_M / map->c.resolution);
+    return !map_cell_is_small_obstacle(map, gx, gy, OCCUPIED_LOG_ODDS, noise_span_cells);
 }
 
 static NavFootprint check_static_footprint(float x, float y, bool include_local, bool known_only)
@@ -339,7 +318,8 @@ NavPlanResult App_NavigationPlan_CreateWithLocal(float x, float y, bool include_
         .limit_inflation_to_radius = true,
         .is_cleared = include_local ? is_static_cleared : NULL,
         .clear_ctx = &g_nav_local_map,
-        .soft_inflate_around_unknown = true
+        .soft_inflate_around_unknown = true,
+        .static_noise_span_m = NAV_BODY_RADIUS_M
     };
     BuildMapPlanBuffers buffers;
     App_BuildMap_BorrowPlanBuffers(&buffers);

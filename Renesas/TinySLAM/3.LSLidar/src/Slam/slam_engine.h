@@ -127,6 +127,9 @@ typedef struct {
     uint16_t nav_lost_frames;      /**< 连续匹配回退计数，超限时自动扩窗重定位防止永久丢定位。 */
     bool nav_has_relocation_candidate;
     Pose nav_relocation_transform;
+    bool nav_has_near_candidate;  /**< 停车后需下一圈独立复核的近位姿候选。 */
+    Pose nav_near_transform;
+    uint32_t nav_last_near_probe_scan;
     uint16_t nav_recovery_slot;
     Pose nav_recovery_best_pose;
     float nav_recovery_best_score, nav_recovery_alternate_score;

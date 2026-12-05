@@ -1216,7 +1216,7 @@ static void test_competition_moved_obstacles_and_local_avoid(void)
 
 static void test_speckle_and_tiny_obstacle_filtered(void)
 {
-    /* 保墙去噪验证：1 格(4 cm)与 2 格(8 cm)静态杂点、以及开阔区 1~2 格动态雷达飞点均不得引发刹车或重规划，
+    /* 保墙去噪验证：跨度不超过车体半径的静态杂点、以及开阔区 1~2 格动态雷达飞点均不得引发刹车或重规划，
      * 同时 1 格厚的真实走廊墙壁必须完整保留。 */
     robot = (Pose){.x = 0.02f, .y = 0.02f, .theta = 0.0f};
     App_Navigation_Init();
@@ -1233,10 +1233,20 @@ static void test_speckle_and_tiny_obstacle_filtered(void)
     g_build_map_cells[cy * BUILD_MAP_WIDTH + cx + 25U].log_odds = 3.5f;
     g_build_map_cells[cy * BUILD_MAP_WIDTH + cx + 45U].log_odds = 3.5f;
     g_build_map_cells[cy * BUILD_MAP_WIDTH + cx + 46U].log_odds = 3.5f;
+    for (unsigned y = cy; y <= cy + 1U; ++y) {
+        for (unsigned x = cx + 62U; x <= cx + 63U; ++x) {
+            g_build_map_cells[y * BUILD_MAP_WIDTH + x].log_odds = 3.5f;
+        }
+    }
+    for (unsigned x = cx + 100U; x <= cx + 102U; ++x) {
+        g_build_map_cells[cy * BUILD_MAP_WIDTH + x].log_odds = 3.5f;
+    }
 
     /* 1 格厚的真墙必须依然被足迹检查拦住，而 1~2 格孤立碎点必须被滤除。 */
     assert(App_NavigationPlan_CheckFootprint(1.02f, 0.02f) == NAV_FOOTPRINT_CLEAR);
     assert(App_NavigationPlan_CheckFootprint(1.82f, 0.02f) == NAV_FOOTPRINT_CLEAR);
+    assert(App_NavigationPlan_CheckFootprint(2.54f, 0.06f) == NAV_FOOTPRINT_CLEAR);
+    assert(App_NavigationPlan_CheckFootprint(4.06f, 0.02f) == NAV_FOOTPRINT_BLOCKED);
     assert(App_NavigationPlan_CheckFootprint(1.02f, 0.26f) == NAV_FOOTPRINT_BLOCKED);
 
     const float goal_x = 3.22f;
@@ -1293,7 +1303,7 @@ static void test_expanded_map_navigation(void)
     assert(App_NavigationPlan_CheckFootprint(0.0f, 9.1f) == NAV_FOOTPRINT_OUTSIDE);
 }
 
-static void feed_room_scan(float yaw_error)
+static void feed_room_scan(float yaw_error, float obstacle_x)
 {
     const Stm32PoseDef odom = {.x = robot.x, .y = robot.y, .yaw = robot.theta};
     const unsigned packets = 24U;
@@ -1306,8 +1316,13 @@ static void feed_room_scan(float yaw_error)
             const float dx = cosf(world), dy = sinf(world);
             const float tx = ((dx >= 0.0f ? 3.1f : -2.4f) - robot.x) / (fabsf(dx) > 1e-6f ? dx : 1e-6f);
             const float ty = ((dy >= 0.0f ? 1.65f : -1.35f) - robot.y) / (fabsf(dy) > 1e-6f ? dy : 1e-6f);
+            float distance = fminf(tx, ty);
+            if (isfinite(obstacle_x) && fabsf(dx) > 1e-6f) {
+                const float t = (obstacle_x - robot.x) / dx;
+                if (t > 0.0f && t < distance && fabsf(robot.y + t * dy) < 0.15f) distance = t;
+            }
             points[j] = (OnePointDef){.angle = (uint16_t)(angle * 18000.0f / SLAM_PI),
-                                     .distance = (uint16_t)(1000.0f * fminf(tx, ty))};
+                                     .distance = (uint16_t)(1000.0f * distance)};
         }
         App_BuildMap_OnPoints(points, POINT_PER_PACK, &odom, clock_us);
     }
@@ -1322,7 +1337,7 @@ static void test_localization_recovers_without_operator(void)
     App_Navigation_Init();
     for (unsigned i = 0; i < 10U; ++i) {
         step();
-        feed_room_scan(0.0f);
+        feed_room_scan(0.0f, NAN);
     }
     App_BuildMap_SetLocalizationMode(true);
     command(NAV_USB_PLAN, 29, 1.85f, 0.0f, false);
@@ -1330,21 +1345,21 @@ static void test_localization_recovers_without_operator(void)
     assert(g_navigation_state == NAV_PREVIEW);
     command(NAV_USB_PATH_RECEIVED, 29, 0.0f, 0.0f, false);
     assert(g_navigation_state == NAV_READY);
-    feed_room_scan(0.0f);
+    feed_room_scan(0.0f, NAN);
     App_Navigation_OnRemoteStart(80, 2000);
     assert(g_navigation_state == NAV_RUNNING);
     connected = false;
     App_BuildMap_SetNavLiveUpdateMode(true);
     for (unsigned i = 0; i < 30U && robot.x < 0.30f; ++i) {
         advance_chassis();
-        feed_room_scan(0.0f);
+        feed_room_scan(0.0f, NAN);
         App_Navigation_Poll();
     }
     assert(robot.x >= 0.15f && mode_out == 1);
     bool saw_coasting = false;
     for (unsigned i = 0; i < 8U && g_navigation_state == NAV_RUNNING; ++i) {
         advance_chassis();
-        feed_room_scan(0.23f);
+        feed_room_scan(0.23f, NAN);
         App_Navigation_Poll();
         if (g_navigation_error == NAV_LOCALIZATION_COASTING) {
             saw_coasting = true;
@@ -1354,14 +1369,14 @@ static void test_localization_recovers_without_operator(void)
     assert(saw_coasting && g_navigation_state == NAV_RUNNING);
     for (unsigned i = 0; i < 6U; ++i) {
         advance_chassis();
-        feed_room_scan(0.0f);
+        feed_room_scan(0.0f, NAN);
         App_Navigation_Poll();
         assert(g_navigation_state == NAV_RUNNING && mode_out == 1);
     }
     assert(g_navigation_error == NAV_OK);
     for (unsigned i = 0; i < 8U; ++i) {
         advance_chassis();
-        feed_room_scan(0.23f);
+        feed_room_scan(0.23f, NAN);
         App_Navigation_Poll();
     }
     assert(g_navigation_state == NAV_RUNNING && g_navigation_error == NAV_LOCALIZATION_COASTING);
@@ -1372,16 +1387,22 @@ static void test_localization_recovers_without_operator(void)
         step();
     }
     assert(g_navigation_state == NAV_RECOVERING && mode_out == 2 && g_navigation_replans == 0U);
-    bool resumed = false;
+    /* 障碍物留在停稳后的原路上，板端必须通过新雷达扫描定位，并自行绕行。 */
+    const float obstacle_x = robot.x + 0.60f;
+    bool resumed = false, detoured = false;
     for (unsigned i = 0; i < 300U && g_navigation_state != NAV_DONE; ++i) {
         if (g_navigation_state == NAV_RECOVERING) App_BuildMap_SetNavRecoveryMode();
         else App_BuildMap_SetNavLiveUpdateMode(true);
         advance_chassis();
-        feed_room_scan(0.0f);
+        feed_room_scan(0.0f, obstacle_x);
         App_Navigation_Poll();
+        const float dx = fabsf(robot.x - obstacle_x);
+        const float dy = fabsf(robot.y);
+        assert(hypotf(dx, fmaxf(0.0f, dy - 0.15f)) >= NAV_BODY_RADIUS_M);
+        if (dx < 0.08f && dy > 0.20f) detoured = true;
         if (g_navigation_replans > 0U && g_navigation_state == NAV_RUNNING && mode_out == 1) resumed = true;
     }
-    assert(resumed && g_navigation_state == NAV_DONE && fabsf(robot.x - 1.85f) <= 0.10f);
+    assert(resumed && detoured && g_navigation_state == NAV_DONE && fabsf(robot.x - 1.85f) <= 0.10f);
     connected = true;
     App_BuildMap_SetSlamEnabled(false);
 }

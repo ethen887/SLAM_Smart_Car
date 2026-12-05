@@ -163,6 +163,8 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
     const size_t width = (size_t)grid.width;
     size_t count = width * (size_t)grid.height;
     if (cost_capacity < count) return false;
+    if (!isfinite(config->static_noise_span_m) || config->static_noise_span_m < 0.0f) return false;
+    const int noise_span_cells = (int)fminf((float)MAX_GRID_SIDE, config->static_noise_span_m / grid.resolution);
     double radius = ceil((double)config->inflation_radius_m / grid.resolution);
     if (radius > MAX_GRID_SIDE) return false;
     size_t lut_count = (size_t)radius * LUT_PRECISION + 2;
@@ -175,15 +177,17 @@ bool NavCostmap_Build(const Map *map, const NavCostmapConfig *config,
     for (size_t i = 0; i < count; ++i) {
         const Cell *cell = &map->cells[i];
         if (!cell->observed || !isfinite(cell->log_odds)) costs[i] = NAV_COST_UNKNOWN;
-        else if (cell->log_odds >= config->occupied_log_odds &&
-                 (!config->is_cleared ||
-                  !config->is_cleared((int)(i % width), (int)(i / width), config->clear_ctx))) {
-            costs[i] = NAV_COST_LETHAL;
+        else if (cell->log_odds >= config->occupied_log_odds) {
+            const int x = (int)(i % width), y = (int)(i / width);
+            const bool cleared = config->is_cleared && config->is_cleared(x, y, config->clear_ctx);
+            const bool noise = !cleared && noise_span_cells > 0 &&
+                               map_cell_is_small_obstacle(map, x, y, config->occupied_log_odds, noise_span_cells);
+            costs[i] = (cleared || noise) ? NAV_COST_FREE : NAV_COST_LETHAL;
         } else {
             costs[i] = NAV_COST_FREE;
         }
     }
-    despeckle_lethal_cells(costs, grid.width, grid.height);
+    if (config->static_noise_span_m <= 0.0f) despeckle_lethal_cells(costs, grid.width, grid.height);
 
     if (radius > 0) {
         const float limit_cells = config->limit_inflation_to_radius

@@ -36,7 +36,7 @@ with tempfile.TemporaryDirectory(prefix="navfn-tests-") as directory:
 
     flags = ["-I" + str(path) for path in [build, *includes]]
     objects = []
-    for source in [nav / "nav_costmap.c", nav / "nav_navfn.c", app / "app_global_plan.c"]:
+    for source in [nav / "nav_costmap.c", nav / "nav_navfn.c", app / "app_global_plan.c", ra / "Slam/map_core.c"]:
         output = build / (source.stem + ".o")
         subprocess.run(["gcc", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
                         *flags, "-c", str(source), "-o", str(output)], check=True)

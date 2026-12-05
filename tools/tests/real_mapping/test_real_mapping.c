@@ -340,6 +340,26 @@ static void test_board_slam_adapter(void)
     assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta + 0.48f) < 0.07f);
     assert(App_BuildMap_NavigationPoseReliable(now_us, 0U));
     assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
+
+    /* 急停后新障碍物仍在，航向误差超出正常跟踪门限，但位姿仍在停车点附近。 */
+    App_BuildMap_SetNavLiveUpdateMode(true);
+    App_BuildMap_ResetScanAccum();
+    sim_moved_box_present = true;
+    const float stopped_yaw = -0.33f;
+    for (int k = 0; k < 3; ++k) {
+        feed_n10_turn(-1.45f, -1.0f, stopped_yaw, -0.80f, -0.92f, 0.06f);
+    }
+    assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    App_BuildMap_SetNavRecoveryMode();
+    App_BuildMap_ResetScanAccum();
+    feed_n10_turn(-1.45f, -1.0f, stopped_yaw, -0.80f, -0.92f, 0.06f);
+    assert(!App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    feed_n10_turn(-1.45f, -1.0f, stopped_yaw, -0.80f, -0.92f, 0.06f);
+    assert(App_BuildMap_NavigationPoseReliable(now_us, 0U));
+    assert(App_BuildMap_GetRobotPose(&est));
+    assert(hypotf(est.x + 0.25f, est.y) < 0.09f && fabsf(est.theta - stopped_yaw) < 0.05f);
+    assert(memcmp(before_ghost, g_build_map_cells, sizeof(before_ghost)) == 0);
+    sim_moved_box_present = false;
 }
 
 int main(void)
@@ -392,6 +412,12 @@ int main(void)
             g_build_map_cells[y * BUILD_MAP_WIDTH + x].log_odds = 1;
         }
     }
+    const unsigned noise_x = hit_col + 16U;
+    for (unsigned y = center_y; y <= center_y + 1U; ++y) {
+        for (unsigned x = noise_x; x <= noise_x + 1U; ++x) {
+            g_build_map_cells[y * BUILD_MAP_WIDTH + x] = (Cell){.observed = 1, .log_odds = 3.0f};
+        }
+    }
     g_build_map_cells[BUILD_MAP_CELLS - 1U].observed = 1;
     g_build_map_cells[BUILD_MAP_CELLS - 1U].log_odds = -1;
     App_BuildMap_PublishSnapshot();
@@ -414,6 +440,14 @@ int main(void)
     unsigned snap_index = (center_y / BUILD_MAP_SNAPSHOT_STEP) * BUILD_MAP_SNAPSHOT_WIDTH +
                           hit_col / BUILD_MAP_SNAPSHOT_STEP;
     assert(((snapshot[23 + snap_index / 4U] >> ((snap_index % 4U) * 2U)) & 3U) == 2U);
+    /* 2×2 噪点跨过降采样格边界，应从四个快照格消失且保留原观测。 */
+    for (unsigned y = center_y; y <= center_y + 1U; ++y) {
+        for (unsigned x = noise_x; x <= noise_x + 1U; ++x) {
+            const unsigned i = (y / 2U) * BUILD_MAP_SNAPSHOT_WIDTH + x / 2U;
+            assert(((snapshot[23 + i / 4U] >> ((i % 4U) * 2U)) & 3U) == 1U);
+            assert(g_build_map_cells[y * BUILD_MAP_WIDTH + x].log_odds > 2.0f);
+        }
+    }
     /* A snapshot reuses marks; the next map update must clear them again. */
     float previous = g_build_map_cells[hit_index].log_odds;
     App_BuildMap_OnPoints(&wall, 1, &pose, gpt_get_timestamp_us());

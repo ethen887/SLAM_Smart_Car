@@ -33,6 +33,41 @@ void map_reset(Map *map)
     memset(map->marks, 0, count);
 }
 
+bool map_cell_is_small_obstacle(const Map *map, int x, int y, float occupied_threshold, int max_span_cells)
+{
+    /* 工作区只需装下小斑点。超过工作区或跨度时即可保留，车载 4 cm 栅格只需容纳 4 格。 */
+    struct { int x, y; } pending[16] = {{x, y}};
+    if (max_span_cells < 1 || x < 0 || y < 0 || x >= map->c.width || y >= map->c.height) return false;
+    const Cell *start = &map->cells[y * map->c.width + x];
+    if (!start->observed || !(start->log_odds >= occupied_threshold)) return false;
+
+    int min_x = x, max_x = x, min_y = y, max_y = y;
+    unsigned tail = 1U;
+    for (unsigned head = 0U; head < tail; ++head) {
+        for (int ny = pending[head].y - 1; ny <= pending[head].y + 1; ++ny) {
+            if (ny < 0 || ny >= map->c.height) continue;
+            for (int nx = pending[head].x - 1; nx <= pending[head].x + 1; ++nx) {
+                if (nx < 0 || nx >= map->c.width) continue;
+                const Cell *cell = &map->cells[ny * map->c.width + nx];
+                if (!cell->observed || !(cell->log_odds >= occupied_threshold)) continue;
+                unsigned i = 0U;
+                while (i < tail && (pending[i].x != nx || pending[i].y != ny)) ++i;
+                if (i < tail) continue;
+
+                if (nx < min_x) min_x = nx;
+                if (nx > max_x) max_x = nx;
+                if (ny < min_y) min_y = ny;
+                if (ny > max_y) max_y = ny;
+                if (max_x - min_x >= max_span_cells || max_y - min_y >= max_span_cells ||
+                    tail == sizeof(pending) / sizeof(pending[0])) return false;
+                pending[tail].x = nx;
+                pending[tail++].y = ny;
+            }
+        }
+    }
+    return true;
+}
+
 /**
  * @brief 使用 Liang-Barsky 算法将连续栅格坐标中的射线裁剪到地图边界内。
  * @return 1 表示线段与地图相交；0 表示完全在地图外。

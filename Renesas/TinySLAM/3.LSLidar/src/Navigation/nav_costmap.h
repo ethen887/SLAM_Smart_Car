@@ -38,6 +38,7 @@ typedef struct {
     bool (*is_cleared)(int gx, int gy, void *ctx); /**< 可选，临时取消已确认空闲的占据种子。 */
     void *clear_ctx;
     bool soft_inflate_around_unknown; /**< 未知区边缘仅增加通行代价，允许已观测的窄段通过。 */
+    float static_noise_span_m; /**< 孤立占据簇的最大噪点跨度。0 保留旧的 1~2 格滤波规则。 */
 } NavCostmapConfig;
 
 /** @brief 膨胀算法使用的调用方预分配工作区，各数组互不重叠。 */

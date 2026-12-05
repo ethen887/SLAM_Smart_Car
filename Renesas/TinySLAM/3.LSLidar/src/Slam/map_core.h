@@ -6,6 +6,7 @@
 #define MAP_CORE_H
 
 #include <stdint.h>
+#include <stdbool.h>
 
 /** @brief 二维栅格地图的配置参数。 */
 typedef struct {
@@ -47,6 +48,9 @@ typedef struct {
     Cell *cells;    /**< 外部提供的栅格存储，共 width * height 项。 */
     uint8_t *marks; /**< 外部提供的帧内去重标记数组，共 width * height 字节。 */
 } Map;
+
+/** @brief 判断某个占据格所在的 8 连通域是否两个轴向跨度均不超过 max_span_cells。 */
+bool map_cell_is_small_obstacle(const Map *map, int x, int y, float occupied_threshold, int max_span_cells);
 
 /**
  * @brief 初始化地图，绑定调用方提供的存储并将所有栅格清零为未知。
